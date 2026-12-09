@@ -1,6 +1,10 @@
-pub mod model;
-pub mod imap;
-pub mod smtp;
-pub mod folder;
 pub mod account;
+pub mod crypto;
+pub mod folder;
+pub mod imap;
+pub mod model;
+pub mod oauth;
+pub mod rules;
+pub mod smtp;
 pub mod store;
+pub mod text;

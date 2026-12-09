@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --color-bg: #ffffff;
   --color-bg-secondary: #f5f5f5;
   --color-bg-hover: #e8e8e8;
@@ -10,26 +11,56 @@
   --color-primary: #2563eb;
   --color-primary-hover: #1d4ed8;
   --color-danger: #dc2626;
+  --color-success: #16a34a;
   --color-unread: #2563eb;
   --color-star: #f59e0b;
   --sidebar-width: 220px;
   --mail-list-width: 360px;
   --toolbar-height: 48px;
+  --color-scrollbar-track: #f1f1f1;
+  --color-scrollbar-thumb: #c1c1c1;
+  --color-scrollbar-thumb-hover: #a0a0a0;
+  /* 控件尺寸统一口径：同类型控件（按钮/下拉框/输入框）必须复用这两个变量，避免各处高度、宽度各异 */
+  --control-height: 26px;
+  --control-width: 168px;
+  --control-width-sm: 112px;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --color-bg: #1a1a2e;
-    --color-bg-secondary: #16213e;
-    --color-bg-hover: #0f3460;
-    --color-bg-active: #1a4870;
-    --color-text: #e0e0e0;
-    --color-text-secondary: #a0a0a0;
-    --color-text-muted: #707070;
-    --color-border: #2a2a4a;
+  :root:not(.dark):not(.light) {
+    color-scheme: dark;
+    /* 深色主题走中性深灰，不用蓝色系，避免与蓝色强调色混成一片、也让正文反色后观感统一 */
+    --color-bg: #1f1f1f;
+    --color-bg-secondary: #252526;
+    --color-bg-hover: #2d2d30;
+    --color-bg-active: #3a3a3d;
+    --color-text: #e6e6e6;
+    --color-text-secondary: #a8a8a8;
+    --color-text-muted: #7a7a7a;
+    --color-border: #3a3a3a;
     --color-primary: #3b82f6;
     --color-primary-hover: #2563eb;
+    --color-scrollbar-track: #252526;
+    --color-scrollbar-thumb: #3f3f3f;
+    --color-scrollbar-thumb-hover: #555555;
   }
+}
+
+:root.dark {
+  color-scheme: dark;
+  --color-bg: #1f1f1f;
+  --color-bg-secondary: #252526;
+  --color-bg-hover: #2d2d30;
+  --color-bg-active: #3a3a3d;
+  --color-text: #e6e6e6;
+  --color-text-secondary: #a8a8a8;
+  --color-text-muted: #7a7a7a;
+  --color-border: #3a3a3a;
+  --color-primary: #3b82f6;
+  --color-primary-hover: #2563eb;
+  --color-scrollbar-track: #252526;
+  --color-scrollbar-thumb: #3f3f3f;
+  --color-scrollbar-thumb-hover: #555555;
 }
 
 * {
@@ -47,11 +78,53 @@ body {
   user-select: none;
 }
 
+/* === 滚动条 === */
+/* 颜色走 CSS 变量，深浅色主题自动跟随，避免深色下仍是浅灰滚动条 */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: var(--color-scrollbar-track);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-scrollbar-thumb);
+  border-radius: 5px;
+  border: 2px solid var(--color-scrollbar-track);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-scrollbar-thumb-hover);
+}
+::-webkit-scrollbar-corner {
+  background: var(--color-scrollbar-track);
+}
+
 .app-container {
   display: flex;
   height: 100vh;
   width: 100vw;
+  overflow: hidden;
 }
+
+/* === 三栏分隔条 === */
+.column-resizer {
+  flex: 0 0 6px;
+  width: 6px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.15s;
+  position: relative;
+  z-index: 5;
+}
+/* 命中区域比视觉宽度更宽一点，细线用鼠标很难精准抓住 */
+.column-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 0 -3px;
+}
+.column-resizer:hover { background: var(--color-primary); }
+/* 拖动过程中禁掉文本选中，否则会一路把界面文字选中 */
+body.column-resizing { user-select: none; cursor: col-resize; }
 
 /* === Sidebar === */
 .sidebar {
@@ -60,6 +133,8 @@ body {
   background: var(--color-bg-secondary);
   border-right: 1px solid var(--color-border);
   overflow: hidden;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .sidebar-header {
@@ -68,11 +143,25 @@ body {
 }
 
 .app-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 18px;
   font-weight: 600;
 }
+/* 标题栏图标直接用安装包的应用图标，和任务栏、托盘保持同一张图 */
+.app-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  object-fit: contain;
+}
 
 .compose-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   margin: 12px 16px;
   padding: 10px;
   background: var(--color-primary);
@@ -84,6 +173,30 @@ body {
   font-weight: 500;
 }
 .compose-btn:hover { background: var(--color-primary-hover); }
+.compose-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--color-primary);
+}
+
+/* 图标统一垂直居中，避免与文字基线错位 */
+.folder-icon,
+.account-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+}
+.folder-item.active .folder-icon,
+.account-header.active .account-icon { color: var(--color-primary); }
+
+/* 同步中的旋转图标 */
+.sync-indicator { display: inline-flex; align-items: center; color: var(--color-primary); }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 
 .account-list {
   flex: 1;
@@ -111,6 +224,44 @@ body {
 }
 .folder-item:hover { background: var(--color-bg-hover); }
 .folder-item.active { background: var(--color-bg-active); font-weight: 600; }
+/* 未订阅的文件夹只在「显示未订阅」时出现，用降低透明度与正常订阅项区分 */
+.folder-item.unsubscribed { opacity: 0.6; }
+.folder-subscribe-toggle {
+  display: block;
+  width: calc(100% - 32px);
+  margin: 4px 16px 8px 36px;
+  padding: 4px 8px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--color-text-muted);
+  background: none;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.folder-subscribe-toggle:hover { background: var(--color-bg-hover); color: var(--color-text); }
+/* 折叠箭头放在左侧内边距里，负外边距抵消占位与 gap，子目录缩进时图标仍对齐 */
+.folder-twisty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  margin-left: -14px;
+  margin-right: -8px;
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.folder-twisty:hover { color: var(--color-text); }
+
+/* 账户名/文件夹名过长时用省略号收掉，避免撑出横向滚动条 */
+.account-name, .folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 20px;
+}
 
 .unread-badge {
   margin-left: auto;
@@ -129,6 +280,9 @@ body {
 }
 
 .settings-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   padding: 8px;
   background: none;
@@ -149,9 +303,24 @@ body {
 /* === Mail List === */
 .mail-list-panel {
   width: var(--mail-list-width);
+  flex-shrink: 0;
   border-right: 1px solid var(--color-border);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+/*
+ * 列表根节点必须是「占满面板高度的纵向 flex」，否则里面的 .mail-list-items
+ * 没有可分配的高度，列表会被面板裁掉且无法滚动。
+ */
+.mail-list {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
   overflow: hidden;
 }
 
@@ -159,18 +328,28 @@ body {
   padding: 12px 16px;
   border-bottom: 1px solid var(--color-border);
   font-weight: 600;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.mail-list-header h2 {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mail-list-items {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .mail-item {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 10px 16px;
+  gap: 6px;
+  /* 左侧只留 10px：复选框平时不占位，内容要尽量靠左，右内边距保持 16px 与工具栏对齐 */
+  padding: 10px 16px 10px 10px;
   border-bottom: 1px solid var(--color-border);
   cursor: pointer;
 }
@@ -179,16 +358,98 @@ body {
 .mail-item.unread .mail-item-from { font-weight: 600; }
 .mail-item.unread .mail-item-subject { font-weight: 600; color: var(--color-text); }
 
+/* === 批量操作 === */
+/* 复选框平时整列不渲染，内容紧贴左侧；进入多选后才插入这一列，
+   用 --checkbox-slot 把缩进统一算出来，会话子邮件才不会跟着错位 */
+.mail-list { --checkbox-slot: 0px; }
+.mail-list.selecting { --checkbox-slot: 19px; }
+/* 行内容是多行的（发件人/主题/预览），父级用 flex-start 对齐；复选框单独 align-self:center
+   才能在整行高度里垂直居中，而不是贴着第一行文字 */
+.mail-item-checkbox { display: none; align-items: center; align-self: center; cursor: pointer; }
+.mail-list.selecting .mail-item-checkbox { display: flex; }
+.mail-item-checkbox input { cursor: pointer; margin: 0; }
+/* 工具栏的全选改成复选框，和列表里的勾选框同一套交互 */
+.select-all-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--color-text);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+}
+.select-all-checkbox input { cursor: pointer; margin: 0; }
+.batch-count { font-size: 12px; color: var(--color-text-secondary); align-self: center; }
+.batch-move-select {
+  font-size: 12px;
+  padding: 3px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  max-width: 140px;
+}
+.batch-delete-btn { color: var(--color-danger); }
+.list-filter-select {
+  height: var(--control-height);
+  /* 以 92px 为基准宽度，但允许收缩：面板被拖到 240px 时若不让步，
+     后面的密度按钮会被挤到第二行（用户看到的「舒适/紧凑折行」） */
+  flex: 0 1 92px;
+  min-width: 0;
+  font-size: 12px;
+  padding: 0 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+/* 升降序切换按钮：正方形与下拉同高，比再放一个下拉省 66px 宽度，避免工具栏折行 */
+.sort-direction-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-height);
+  height: var(--control-height);
+  flex-shrink: 0;
+  padding: 0;
+  background: none;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--color-text);
+}
+.sort-direction-btn:hover { background: var(--color-bg-hover); }
+
 .mail-item-content { flex: 1; min-width: 0; }
-.mail-item-header { display: flex; justify-content: space-between; }
-.mail-item-from { font-size: 13px; color: var(--color-text); }
-.mail-item-date { font-size: 12px; color: var(--color-text-muted); }
+.mail-item-header { display: flex; justify-content: space-between; gap: 6px; min-width: 0; }
+.mail-item-from {
+  font-size: 13px;
+  color: var(--color-text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mail-item-account {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  margin-left: 6px;
+  margin-right: auto;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mail-item-date { font-size: 12px; color: var(--color-text-muted); flex-shrink: 0; white-space: nowrap; }
 .mail-item-subject { font-size: 13px; color: var(--color-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mail-item-preview { font-size: 12px; color: var(--color-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 
 /* === Mail Reader === */
 .mail-reader-panel {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -198,28 +459,46 @@ body {
   flex: 1;
   display: flex;
   flex-direction: column;
+  min-height: 0;
   overflow: hidden;
 }
 
 .mail-reader-toolbar {
   display: flex;
-  gap: 8px;
-  padding: 8px 16px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 16px;
   border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
 }
 .mail-reader-toolbar button {
-  padding: 6px 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  /* 高度统一取控件变量，和「移动到」按钮、列表工具栏按钮保持同一视觉高度 */
+  height: var(--control-height);
+  padding: 0 10px;
   background: none;
   border: 1px solid var(--color-border);
   border-radius: 4px;
   cursor: pointer;
   font-size: 13px;
+  /* 按钮文字必须跟随主题，否则深色模式下是系统默认的近黑色，完全看不清 */
+  color: var(--color-text);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .mail-reader-toolbar button:hover { background: var(--color-bg-hover); }
+/* 星标按钮激活态：图标着色，深色模式下也保持可辨识 */
+.icon-star-active { color: var(--color-star); }
 
 .mail-reader-header {
   padding: 16px 24px;
   border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
 }
 
 .mail-subject { font-size: 20px; font-weight: 600; margin-bottom: 12px; }
@@ -227,16 +506,68 @@ body {
 .mail-meta > div { margin-top: 4px; }
 .mail-meta .label { color: var(--color-text-muted); margin-right: 8px; }
 
-.mail-reader-body {
+/*
+ * 阅读器内容区必须撑满剩余高度并把高度传给正文区，
+ * 旧实现这个 div 没有 flex 规则，正文区高度塌成内容高度，iframe 就只剩几十像素。
+ */
+.mail-reader-content {
   flex: 1;
-  padding: 16px 24px;
-  overflow-y: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-.mail-html-frame {
-  width: 100%;
-  height: 100%;
+.mail-reader-body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 24px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* HTML 正文的 iframe 由 JS 按内容高度撑开，滚动条统一交给外层容器，
+   这样阅读器和邮件列表用的是同一套滚动条样式，不再出现「一边系统样式一边自定义」 */
+.mail-reader-body.html-mode {
+  display: block;
+  padding: 16px 24px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* === 远程图片拦截提示 === */
+.remote-image-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 24px 0;
+  padding: 8px 12px;
+  background: var(--color-bg-hover);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+.remote-image-banner button {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  background: var(--color-primary);
+  color: #fff;
   border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.remote-image-banner button:hover { background: var(--color-primary-hover); }
+
+.mail-html-frame {
+  display: block;
+  width: 100%;
+  /* 只是首帧兜底高度，加载完成后会被测量出的真实内容高度覆盖 */
+  height: 120px;
+  border: none;
+  background: transparent;
 }
 
 .mail-text-body {
@@ -272,14 +603,23 @@ body {
   background: var(--color-bg);
   border-radius: 12px;
   padding: 24px;
-  min-width: 400px;
-  max-width: 500px;
+  width: 560px;
+  max-width: calc(100vw - 48px);
+  max-height: 85vh;
+  overflow-y: auto;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+  color: var(--color-text);
 }
 
-.dialog h2 { margin-bottom: 16px; }
+.dialog h2 { margin-bottom: 16px; color: var(--color-text); }
+
+.dialog-header-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+.dialog-header-bar h2 { margin-bottom: 0; }
+.dialog-close-btn { background: none; border: none; color: var(--color-text-secondary); cursor: pointer; font-size: 18px; padding: 4px 8px; border-radius: 4px; }
+.dialog-close-btn:hover { color: var(--color-text); background: var(--color-bg-hover); }
 
 .provider-list { display: flex; flex-direction: column; gap: 8px; }
+.provider-list p { color: var(--color-text-secondary); }
 .provider-btn {
   padding: 12px 16px;
   background: var(--color-bg-secondary);
@@ -288,36 +628,85 @@ body {
   cursor: pointer;
   text-align: left;
   font-size: 14px;
+  color: var(--color-text);
 }
 .provider-btn:hover { background: var(--color-bg-hover); }
 .provider-btn.active { border-color: var(--color-primary); }
 
 .credentials-form { display: flex; flex-direction: column; gap: 12px; }
 .credentials-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--color-text-secondary); }
-.credentials-form input { padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 6px; font-size: 14px; }
+.credentials-form input { padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 6px; font-size: 14px; background: var(--color-bg); color: var(--color-text); }
 
 .form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
-.form-actions button { padding: 8px 16px; border-radius: 6px; cursor: pointer; }
+.form-actions button { padding: 8px 16px; border-radius: 6px; cursor: pointer; background: var(--color-bg-secondary); color: var(--color-text); border: 1px solid var(--color-border); }
+.form-actions button:hover { background: var(--color-bg-hover); }
 .form-actions button:last-child { background: var(--color-primary); color: white; border: none; }
+.form-actions button:last-child:hover { background: var(--color-primary-hover); }
+.form-actions .danger-btn {
+  margin-right: auto;
+  color: var(--color-danger);
+  border-color: var(--color-danger);
+}
+.form-actions .danger-btn:hover { background: var(--color-danger); color: white; }
 
 .hint { font-size: 12px; color: var(--color-star); padding: 8px; background: #fffbeb; border-radius: 4px; }
+:root.dark .hint { background: #422006; }
 .error { color: var(--color-danger); font-size: 13px; }
 
+/* 连接测试结果：IMAP / SMTP 分两行，失败行直接展示后端返回的原始错误 */
+.connection-test-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+}
+.test-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; }
+.test-row.ok { color: var(--color-success); }
+.test-row.fail { color: var(--color-danger); }
+.test-label { flex-shrink: 0; width: 42px; font-weight: 600; color: var(--color-text); }
+.test-detail { flex: 1; min-width: 0; word-break: break-word; color: var(--color-text-secondary); }
+
 /* === Compose === */
+/* 居中浮层：位置与尺寸由组件按视口计算后写成内联样式，这里只兜底限制不超出窗口 */
 .compose-window {
   position: fixed;
-  bottom: 16px;
-  right: 16px;
-  width: 480px;
-  height: 400px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
   background: var(--color-bg);
   border: 1px solid var(--color-border);
   border-radius: 12px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   z-index: 50;
 }
+/* 最大化铺满主窗口，去掉圆角与边框贴合边界 */
+.compose-window.maximized {
+  inset: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+}
+/* 最小化只留标题栏，贴右下角，便于随时还原 */
+.compose-window.minimized {
+  left: auto;
+  top: auto;
+  right: 16px;
+  bottom: 16px;
+  width: 300px;
+  height: auto;
+}
+.compose-window.minimized .compose-form,
+.compose-window.minimized .compose-actions,
+.compose-window.minimized .compose-error,
+.compose-window.minimized .compose-attachments { display: none; }
 
 .compose-header {
   display: flex;
@@ -325,11 +714,43 @@ body {
   align-items: center;
   padding: 12px 16px;
   border-bottom: 1px solid var(--color-border);
+  /* 拖动把手：普通态显示抓取手势，最大化/最小化不可拖动 */
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
 }
+.compose-window.maximized .compose-header,
+.compose-window.minimized .compose-header { cursor: default; }
+.compose-window:not(.maximized):not(.minimized) .compose-header:active { cursor: grabbing; }
+.compose-header h3 { font-size: 14px; font-weight: 600; }
+.compose-header-actions { display: flex; align-items: center; gap: 2px; }
+.compose-header-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-height);
+  height: var(--control-height);
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  padding: 0;
+}
+.compose-header-actions button:hover { background: var(--color-bg-hover); color: var(--color-text); }
 
-.compose-form { flex: 1; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; }
-.compose-form input { padding: 6px 8px; border: 1px solid var(--color-border); border-radius: 4px; }
-.compose-form textarea { flex: 1; padding: 8px; border: 1px solid var(--color-border); border-radius: 4px; resize: none; font-family: inherit; }
+.compose-form { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; }
+.compose-form input { height: var(--control-height); padding: 0 8px; border: 1px solid var(--color-border); border-radius: 4px; background: var(--color-bg); color: var(--color-text); font-family: inherit; }
+.compose-form textarea { flex: 1; min-height: 0; padding: 8px; border: 1px solid var(--color-border); border-radius: 4px; resize: none; font-family: inherit; background: var(--color-bg); color: var(--color-text); }
+.compose-account-select { height: var(--control-height); padding: 0 8px; border: 1px solid var(--color-border); border-radius: 4px; background: var(--color-bg); color: var(--color-text); font-family: inherit; }
+
+.compose-recipient-field { position: relative; display: flex; }
+.compose-recipient-field input { flex: 1; }
+.contact-suggestions { position: absolute; top: 100%; left: 0; right: 0; z-index: 20; margin: 4px 0 0; padding: 4px 0; list-style: none; background: var(--color-bg); border: 1px solid var(--color-border); border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15); max-height: 200px; overflow-y: auto; }
+.contact-suggestion { padding: 6px 10px; cursor: pointer; display: flex; flex-direction: column; }
+.contact-suggestion.active, .contact-suggestion:hover { background: var(--color-bg-hover); }
+.contact-suggestion-name { font-size: 13px; }
+.contact-suggestion-address { font-size: 11px; color: var(--color-text-secondary); }
 
 .compose-actions { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--color-border); }
 .send-btn { padding: 8px 24px; background: var(--color-primary); color: white; border: none; border-radius: 6px; cursor: pointer; }
@@ -341,14 +762,19 @@ body {
   gap: 4px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
 }
 .mail-list-search input {
   flex: 1;
+  min-width: 0;
   padding: 6px 8px;
   border: 1px solid var(--color-border);
   border-radius: 4px;
   font-size: 13px;
+  background: var(--color-bg);
+  color: var(--color-text);
 }
+.mail-list-search input::placeholder { color: var(--color-text-muted); }
 .search-btn, .search-clear-btn {
   padding: 6px 10px;
   background: none;
@@ -360,34 +786,102 @@ body {
 
 .mail-list-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   padding: 4px 16px;
   border-bottom: 1px solid var(--color-border);
   gap: 4px;
+  row-gap: 6px;
+  flex-shrink: 0;
+}
+/* 常规工具栏只有筛选、排序、升降序、密度四个控件，强制单行：
+   允许换行时窄面板会把「舒适/紧凑」挤到第二行 */
+.mail-list:not(.selecting) .mail-list-toolbar {
+  flex-wrap: nowrap;
 }
 .thread-toggle-btn {
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--control-height);
+  padding: 0 8px;
   background: none;
   border: 1px solid var(--color-border);
   border-radius: 4px;
   cursor: pointer;
   font-size: 12px;
+  color: var(--color-text);
+  /* 栏宽较窄时按钮文字不能折行，放不下就让整行换行 */
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .thread-toggle-btn:hover { background: var(--color-bg-hover); }
 .thread-toggle-btn.active { background: var(--color-primary); color: white; border-color: var(--color-primary); }
 
+/* 会话封数做成小胶囊，比纯文本括号更容易被识别为「会话分组」 */
 .thread-count {
+  display: inline-flex;
+  align-items: center;
   margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background: rgba(59, 130, 246, 0.16);
   color: var(--color-primary);
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  vertical-align: middle;
 }
 
+/* 会话视图的区分靠主题行里的展开箭头 + 封数胶囊 + 子邮件缩进。
+   不给会话行画左侧色条：会话行是逐行堆叠的，色条会连成一条贯穿整个列表的竖线，看不出含义；
+   箭头占用星标所在的那一栏（同一时间只显示其一），主题行不会被右推，切换视图时内容也不会左右跳 */
+.thread-group-block { display: flex; flex-direction: column; }
+.thread-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.thread-expand-btn:hover { color: var(--color-text); }
+/* 多封会话的星标移到主题行尾，紧贴封数胶囊 */
+.thread-inline-star { margin-left: 4px; vertical-align: -1px; }
+/* 展开出来的子邮件缩进到父行正文位置，和会话行本身形成层级感 */
+.mail-item.thread-child {
+  /* 10px 内边距 + 星标/箭头列 14px + 间距 6px，再叠加多选时插入的复选框列 */
+  padding: 6px 16px 6px calc(30px + var(--checkbox-slot));
+  background: var(--color-bg-secondary);
+  border-bottom: 1px solid var(--color-border);
+}
+.mail-item.thread-child:hover { background: var(--color-bg-hover); }
+.mail-item.thread-child.selected { background: var(--color-bg-active); }
+.mail-item.thread-child .mail-item-header { margin-bottom: 2px; }
+
 /* === Star Icon === */
-.star-icon { cursor: pointer; font-size: 14px; }
+/* 星标列与折叠箭头同宽同高，会话视图的箭头才会和列表视图的星标垂直对齐 */
+.mail-item-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  cursor: pointer;
+}
+.star-icon { cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; color: var(--color-text-secondary); }
 .star-icon.active { color: var(--color-star); }
 
 /* === Attachment Icon === */
-.attachment-icon { font-size: 14px; padding-top: 2px; }
+.attachment-icon { display: inline-flex; align-items: center; font-size: 14px; padding-top: 2px; color: var(--color-text-secondary); }
 
 /* === Mail Attachments === */
 .mail-attachments {
@@ -395,7 +889,7 @@ body {
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg-secondary);
 }
-.attachments-label { font-size: 13px; font-weight: 500; color: var(--color-text-secondary); }
+.attachments-label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 500; color: var(--color-text-secondary); }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .attachment-item {
   display: flex;
@@ -429,6 +923,12 @@ body {
 }
 
 /* === Thread View === */
+.mail-thread {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 24px;
+}
 .thread-container {
   flex: 1;
   overflow-y: auto;
@@ -452,9 +952,11 @@ body {
 .thread-sender { font-weight: 500; font-size: 13px; }
 .thread-date { font-size: 12px; color: var(--color-text-muted); }
 .thread-message-body { font-size: 14px; line-height: 1.6; }
+/* 会话里每封邮件的 iframe 同样按内容高度撑开，由外层 .mail-thread 统一滚动 */
+.thread-message-body .mail-html-frame { height: 120px; }
 
 /* === Compose Body Wrapper === */
-.compose-body-wrapper { flex: 1; display: flex; flex-direction: column; }
+.compose-body-wrapper { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .compose-body-toolbar {
   display: flex;
   gap: 4px;
@@ -477,7 +979,9 @@ body {
   border: 1px solid var(--color-border);
   border-radius: 4px;
   overflow-y: auto;
-  min-height: 150px;
+  min-height: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
   font-family: inherit;
   font-size: 14px;
   line-height: 1.6;
@@ -513,6 +1017,31 @@ body {
   font-size: 13px;
 }
 
+.mail-list-load-older {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 8px 12px 16px;
+  padding: 9px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.mail-list-load-older:hover:not(:disabled) {
+  background: var(--color-bg-hover);
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.mail-list-load-older:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
 /* === Toast Notifications === */
 .toast-container {
   position: fixed;
@@ -542,6 +1071,17 @@ body {
 .toast-error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
 .toast-icon { font-size: 16px; flex-shrink: 0; }
 .toast-message { flex: 1; }
+.toast-action {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.toast-action:hover { opacity: 0.8; }
 
 @keyframes toast-in {
   from { opacity: 0; transform: translateX(20px); }
@@ -549,12 +1089,21 @@ body {
 }
 
 @media (prefers-color-scheme: dark) {
-  .toast-success { background: #064e3b; color: #a7f3d0; border-color: #065f46; }
-  .toast-error { background: #7f1d1d; color: #fecaca; border-color: #991b1b; }
+  :root:not(.dark):not(.light) .toast-success { background: #064e3b; color: #a7f3d0; border-color: #065f46; }
+  :root:not(.dark):not(.light) .toast-error { background: #7f1d1d; color: #fecaca; border-color: #991b1b; }
 }
 
+:root.dark .toast-success { background: #064e3b; color: #a7f3d0; border-color: #065f46; }
+:root.dark .toast-error { background: #7f1d1d; color: #fecaca; border-color: #991b1b; }
+
 /* === Move Menu === */
-.move-menu-wrapper { position: relative; }
+/* 包一层是为了给绝对定位的菜单做锚点；这里同时对齐高度，否则「移动到」按钮比同行按钮高 */
+.move-menu-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--control-height);
+}
 .move-menu {
   position: absolute;
   top: 100%;
@@ -580,6 +1129,61 @@ body {
 }
 .move-menu-item:hover { background: var(--color-bg-hover); }
 
+/* === 邮件右键菜单 === */
+.context-menu {
+  position: fixed;
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  min-width: 170px;
+  max-height: 60vh;
+  overflow-y: auto;
+  z-index: 90;
+  padding: 4px 0;
+}
+.context-menu-item {
+  display: block;
+  width: 100%;
+  padding: 7px 14px;
+  background: none;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.context-menu-item:hover { background: var(--color-bg-hover); }
+.context-menu-item.danger { color: #c0392b; }
+/* 子菜单紧跟在「移动到」下方，缩进区分层级，不另外弹一层浮层 */
+.context-menu-submenu {
+  border-top: 1px solid var(--color-border);
+  border-bottom: 1px solid var(--color-border);
+  margin: 4px 0;
+  padding: 4px 0 4px 12px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* === 写信窗口拖放附件 === */
+.compose-window.dragging { border-color: var(--color-primary, #4a90d9); }
+.compose-drop-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--color-primary, #4a90d9);
+  border-radius: 12px;
+  background: rgba(74, 144, 217, 0.08);
+  color: var(--color-primary, #4a90d9);
+  font-size: 14px;
+  z-index: 20;
+  /* 提示层不能挡住 drop 事件，否则松手时会落到提示层而不是窗口 */
+  pointer-events: none;
+}
+
 /* === Unified Inbox === */
 .unified-inbox-item {
   display: flex;
@@ -594,17 +1198,20 @@ body {
 .unified-inbox-item.active { background: var(--color-bg-active); font-weight: 600; }
 
 /* === Settings Dialog === */
-.settings-dialog {
-  min-width: 480px;
-  max-width: 560px;
-  max-height: 80vh;
-  overflow-y: auto;
-}
 .dialog-content {
   background: var(--color-bg);
   border-radius: 12px;
   padding: 24px;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+  width: 560px;
+  max-width: calc(100vw - 48px);
+  max-height: 85vh;
+  overflow-y: auto;
+}
+/* 设置项较多，单独放宽；用复合选择器保证不被上面的 .dialog-content 覆盖 */
+.dialog-content.settings-dialog {
+  width: 720px;
+  max-width: calc(100vw - 48px);
 }
 .dialog-header {
   display: flex;
@@ -620,19 +1227,61 @@ body {
   color: var(--color-text-secondary);
 }
 .dialog-header button:hover { color: var(--color-text); }
-.settings-body { display: flex; flex-direction: column; gap: 20px; }
-.settings-section { border-bottom: 1px solid var(--color-border); padding-bottom: 16px; }
-.settings-section:last-child { border-bottom: none; padding-bottom: 0; }
+/* 左侧选项卡 + 右侧内容面板：内容过长时只在面板内部滚动，选项卡始终可见 */
+.settings-layout {
+  display: flex;
+  gap: 16px;
+  min-height: 360px;
+  max-height: min(560px, calc(100vh - 200px));
+}
+.settings-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 0 132px;
+  padding-right: 8px;
+  border-right: 1px solid var(--color-border);
+  overflow-y: auto;
+}
+.settings-tab {
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.settings-tab:hover { background: var(--color-bg-hover); color: var(--color-text); }
+.settings-tab.active {
+  background: var(--color-bg-active);
+  color: var(--color-primary);
+  font-weight: 500;
+}
+.settings-panel {
+  flex: 1;
+  min-width: 0;
+  padding-right: 4px;
+  overflow-y: auto;
+}
+.settings-section { padding-bottom: 8px; }
 .settings-section h4 { margin-bottom: 12px; font-size: 14px; color: var(--color-text-secondary); }
 .settings-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 8px;
 }
 .settings-row label { font-size: 13px; color: var(--color-text); }
 .settings-row select {
-  padding: 4px 8px;
+  /* 同类型控件统一宽度，避免下拉框长短不一参差不齐 */
+  width: var(--control-width);
+  max-width: 100%;
+  height: var(--control-height);
+  padding: 0 8px;
   border: 1px solid var(--color-border);
   border-radius: 4px;
   background: var(--color-bg);
@@ -648,7 +1297,11 @@ body {
   font-family: inherit;
   font-size: 13px;
   margin-top: 8px;
+  /* 输入框默认是浏览器白底黑字，深色模式下必须显式跟随主题 */
+  background: var(--color-bg);
+  color: var(--color-text);
 }
+.signature-editor::placeholder { color: var(--color-text-muted); }
 .save-sig-btn {
   margin-top: 8px;
   padding: 6px 16px;
@@ -663,17 +1316,32 @@ body {
 .settings-hint { font-size: 13px; color: var(--color-text-muted); }
 
 /* === Account Edit Button === */
-.account-edit-btn {
+/* 两个按钮统一放进 .account-actions：旧实现给每个按钮都设 margin-left:auto，
+   名称长短变化时按钮位置会跟着漂移，与名称不在同一视觉基线 */
+.account-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
   margin-left: auto;
+  flex-shrink: 0;
+}
+.account-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
   background: none;
   border: none;
   cursor: pointer;
   font-size: 13px;
-  opacity: 0;
+  /* 常显而不是只在 hover 出现：隐藏状态下用户根本找不到账户编辑/删除入口 */
+  opacity: 0.55;
   transition: opacity 0.2s;
-  padding: 2px 4px;
+  padding: 0;
+  flex-shrink: 0;
 }
-.account-header:hover .account-edit-btn { opacity: 0.7; }
+.account-header:hover .account-edit-btn { opacity: 0.85; }
 .account-edit-btn:hover { opacity: 1 !important; }
 
 /* === Compose Attachments === */
@@ -720,6 +1388,11 @@ body {
   gap: 6px;
   font-size: 13px;
 }
+/* .credentials-form label 默认纵向排列，勾选框行需要显式改回横向 */
+.credentials-form .checkbox-label {
+  flex-direction: row;
+  align-items: center;
+}
 .checkbox-label input[type="checkbox"] {
   width: 16px;
   height: 16px;
@@ -752,12 +1425,21 @@ body {
 
 /* === Density Toggle Button === */
 .density-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: var(--control-height);
+  flex-shrink: 0;
   background: none;
   border: 1px solid var(--color-border);
   border-radius: 4px;
   cursor: pointer;
-  padding: 4px 8px;
-  font-size: 14px;
+  /* 带文字后不再固定宽度，否则中文文案会被裁掉 */
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--color-text);
 }
 .density-toggle-btn:hover {
   background: var(--color-bg-hover);
@@ -766,10 +1448,20 @@ body {
 /* === Rules Manager === */
 .rules-manager select,
 .rules-manager input {
-  font-size: 12px;
-  padding: 3px 6px;
+  height: var(--control-height);
+  padding: 0 6px;
   margin: 2px;
+  /* 原生控件默认白底，深色模式下必须显式跟随主题 */
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
 }
+/* 账号选择与规则表单里的下拉框统一宽度，行内四个控件才能对齐成网格 */
+.rules-manager > select { width: var(--control-width); }
+.rule-add-form select { width: var(--control-width); flex: 0 0 var(--control-width); }
+.rule-add-form input { flex: 1 1 var(--control-width); min-width: 0; }
+.rules-manager input::placeholder { color: var(--color-text-muted); }
 .rule-list {
   margin: 6px 0;
 }
@@ -808,8 +1500,28 @@ body {
 .rule-add-form button:disabled { opacity: 0.5; }
 
 /* === Folder Mapping Manager === */
-.folder-mapping-manager select {
-  font-size: 12px;
-  padding: 3px 6px;
+.folder-mapping-manager > select {
+  width: var(--control-width);
+  height: var(--control-height);
+  padding: 0 6px;
   margin: 2px 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
 }
+
+/* === Add Account Button === */
+.add-account-btn-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  background: none;
+  border: none;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+.add-account-btn-footer:hover { color: var(--color-text); }

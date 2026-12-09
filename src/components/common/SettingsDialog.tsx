@@ -1,16 +1,40 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { LuX, LuArrowRight } from "react-icons/lu";
 import { useMailStore, MailRule, FolderMapping } from "../../stores/mailStore";
-import { useSettingsStore } from "../../stores/settingsStore";
+import { useSettingsStore, SYNC_INTERVAL_OPTIONS } from "../../stores/settingsStore";
+
+/** 选项卡定义。内容太长时平铺会让用户一路滚，分类后每屏只看一类。 */
+const SETTINGS_TABS = [
+  { id: "appearance", label: "settings.appearance" },
+  { id: "general", label: "settings.general" },
+  { id: "signature", label: "settings.signature" },
+  { id: "rules", label: "settings.rules" },
+  { id: "folderMapping", label: "settings.folderMapping" },
+] as const;
+
+type SettingsTabId = (typeof SETTINGS_TABS)[number]["id"];
+
+/** 同步间隔挡位与文案的映射，顺序即下拉框顺序 */
+const SYNC_INTERVAL_LABELS: Record<number, string> = {
+  30000: "settings.syncIntervalOptions.realtime",
+  300000: "settings.syncIntervalOptions.m5",
+  900000: "settings.syncIntervalOptions.m15",
+  1800000: "settings.syncIntervalOptions.m30",
+  0: "settings.syncIntervalOptions.manual",
+};
 
 export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const { accounts, listRules, saveRule, deleteRule, getFolderMapping, saveFolderMapping, folders } = useMailStore();
   const {
-    locale, theme, signatures, syncIntervalMs, defaultHtmlMode,
+    locale, theme, signatures, syncIntervalMs, defaultHtmlMode, closeToTray,
+    threadView, listDensity,
     setLocale, setTheme, setSignature, removeSignature,
-    setSyncInterval, setDefaultHtmlMode,
+    setSyncInterval, setDefaultHtmlMode, setCloseToTray,
+    setThreadView, setListDensity,
   } = useSettingsStore();
+  const [activeTab, setActiveTab] = useState<SettingsTabId>("appearance");
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
     accounts.length > 0 ? accounts[0].id : ""
   );
@@ -40,117 +64,162 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
       <div className="dialog-content settings-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="dialog-header">
           <h3>{t("settings.title")}</h3>
-          <button onClick={onClose}>✕</button>
+          <button onClick={onClose}><LuX size={15} /></button>
         </div>
-        <div className="settings-body">
-          <section className="settings-section">
-            <h4>{t("settings.appearance")}</h4>
-            <div className="settings-row">
-              <label>{t("settings.language")}</label>
-              <select value={locale} onChange={(e) => setLocale(e.target.value)}>
-                <option value="zh-CN">中文</option>
-                <option value="en">English</option>
-              </select>
-            </div>
-            <div className="settings-row">
-              <label>{t("settings.theme")}</label>
-              <select value={theme} onChange={(e) => setTheme(e.target.value as "light" | "dark" | "system")}>
-                <option value="system">{t("settings.system")}</option>
-                <option value="light">{t("settings.light")}</option>
-                <option value="dark">{t("settings.dark")}</option>
-              </select>
-            </div>
-          </section>
-
-          <section className="settings-section">
-            <h4>{t("settings.general")}</h4>
-            <div className="settings-row">
-              <label>{t("settings.syncInterval")}</label>
-              <select
-                value={syncIntervalMs}
-                onChange={(e) => setSyncInterval(Number(e.target.value))}
+        <div className="settings-layout">
+          <nav className="settings-tabs">
+            {SETTINGS_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                className={`settings-tab${activeTab === tab.id ? " active" : ""}`}
+                onClick={() => setActiveTab(tab.id)}
               >
-                <option value={30000}>30s</option>
-                <option value={60000}>1min</option>
-                <option value={120000}>2min</option>
-                <option value={300000}>5min</option>
-              </select>
-            </div>
-            <div className="settings-row">
-              <label>{t("settings.defaultEditor")}</label>
-              <select
-                value={defaultHtmlMode ? "html" : "plain"}
-                onChange={(e) => setDefaultHtmlMode(e.target.value === "html")}
-              >
-                <option value="plain">{t("compose.plainText")}</option>
-                <option value="html">{t("compose.richText")}</option>
-              </select>
-            </div>
-          </section>
-
-          <section className="settings-section">
-            <h4>{t("settings.signature")}</h4>
-            {accounts.length > 0 ? (
-              <>
+                {t(tab.label)}
+              </button>
+            ))}
+          </nav>
+          <div className="settings-panel">
+            {activeTab === "appearance" && (
+              <section className="settings-section">
                 <div className="settings-row">
-                  <label>{t("account.selectProvider")}</label>
+                  <label>{t("settings.language")}</label>
+                  <select value={locale} onChange={(e) => setLocale(e.target.value)}>
+                    <option value="zh-CN">中文</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>{t("settings.theme")}</label>
+                  <select value={theme} onChange={(e) => setTheme(e.target.value as "light" | "dark" | "system")}>
+                    <option value="system">{t("settings.system")}</option>
+                    <option value="light">{t("settings.light")}</option>
+                    <option value="dark">{t("settings.dark")}</option>
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>{t("settings.viewMode")}</label>
                   <select
-                    value={selectedAccountId}
-                    onChange={(e) => handleAccountChange(e.target.value)}
+                    value={threadView ? "thread" : "list"}
+                    onChange={(e) => setThreadView(e.target.value === "thread")}
                   >
-                    {accounts.map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.display_name || acc.email_address}
-                      </option>
+                    <option value="thread">{t("mail.threadView")}</option>
+                    <option value="list">{t("mail.listView")}</option>
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>{t("settings.listDensity")}</label>
+                  <select
+                    value={listDensity}
+                    onChange={(e) => setListDensity(e.target.value as "compact" | "comfortable")}
+                  >
+                    <option value="compact">{t("settings.compact")}</option>
+                    <option value="comfortable">{t("settings.comfortable")}</option>
+                  </select>
+                </div>
+              </section>
+            )}
+
+            {activeTab === "general" && (
+              <section className="settings-section">
+                <div className="settings-row">
+                  <label>{t("settings.syncInterval")}</label>
+                  <select
+                    value={syncIntervalMs}
+                    onChange={(e) => setSyncInterval(Number(e.target.value))}
+                  >
+                    {SYNC_INTERVAL_OPTIONS.map((ms) => (
+                      <option key={ms} value={ms}>{t(SYNC_INTERVAL_LABELS[ms])}</option>
                     ))}
                   </select>
                 </div>
-                <textarea
-                  className="signature-editor"
-                  value={sigContent}
-                  onChange={(e) => setSigContent(e.target.value)}
-                  placeholder={t("settings.signaturePlaceholder")}
-                  rows={5}
-                />
-                <button className="save-sig-btn" onClick={handleSaveSignature}>
-                  {t("settings.saveSignature")}
-                </button>
-              </>
-            ) : (
-              <p className="settings-hint">{t("sidebar.addAccount")}</p>
+                <div className="settings-row">
+                  <label>{t("settings.defaultEditor")}</label>
+                  <select
+                    value={defaultHtmlMode ? "html" : "plain"}
+                    onChange={(e) => setDefaultHtmlMode(e.target.value === "html")}
+                  >
+                    <option value="plain">{t("compose.plainText")}</option>
+                    <option value="html">{t("compose.richText")}</option>
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>{t("settings.closeToTray")}</label>
+                  <input
+                    type="checkbox"
+                    checked={closeToTray}
+                    onChange={(e) => setCloseToTray(e.target.checked)}
+                  />
+                </div>
+              </section>
             )}
-          </section>
 
-          <section className="settings-section">
-            <h4>{t("settings.rules")}</h4>
-            {accounts.length > 0 ? (
-              <RulesManager
-                accounts={accounts}
-                folders={folders}
-                listRules={listRules}
-                saveRule={saveRule}
-                deleteRule={deleteRule}
-                t={t}
-              />
-            ) : (
-              <p className="settings-hint">{t("sidebar.addAccount")}</p>
+            {activeTab === "signature" && (
+              <section className="settings-section">
+                {accounts.length > 0 ? (
+                  <>
+                    <div className="settings-row">
+                      <label>{t("account.selectProvider")}</label>
+                      <select
+                        value={selectedAccountId}
+                        onChange={(e) => handleAccountChange(e.target.value)}
+                      >
+                        {accounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.display_name || acc.email_address}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <textarea
+                      className="signature-editor"
+                      value={sigContent}
+                      onChange={(e) => setSigContent(e.target.value)}
+                      placeholder={t("settings.signaturePlaceholder")}
+                      rows={8}
+                    />
+                    <button className="save-sig-btn" onClick={handleSaveSignature}>
+                      {t("settings.saveSignature")}
+                    </button>
+                  </>
+                ) : (
+                  <p className="settings-hint">{t("sidebar.addAccount")}</p>
+                )}
+              </section>
             )}
-          </section>
 
-          <section className="settings-section">
-            <h4>{t("settings.folderMapping")}</h4>
-            {accounts.length > 0 ? (
-              <FolderMappingManager
-                accounts={accounts}
-                folders={folders}
-                getFolderMapping={getFolderMapping}
-                saveFolderMapping={saveFolderMapping}
-                t={t}
-              />
-            ) : (
-              <p className="settings-hint">{t("sidebar.addAccount")}</p>
+            {activeTab === "rules" && (
+              <section className="settings-section">
+                {accounts.length > 0 ? (
+                  <RulesManager
+                    accounts={accounts}
+                    folders={folders}
+                    listRules={listRules}
+                    saveRule={saveRule}
+                    deleteRule={deleteRule}
+                    t={t}
+                  />
+                ) : (
+                  <p className="settings-hint">{t("sidebar.addAccount")}</p>
+                )}
+              </section>
             )}
-          </section>
+
+            {activeTab === "folderMapping" && (
+              <section className="settings-section">
+                {accounts.length > 0 ? (
+                  <FolderMappingManager
+                    accounts={accounts}
+                    folders={folders}
+                    getFolderMapping={getFolderMapping}
+                    saveFolderMapping={saveFolderMapping}
+                    t={t}
+                  />
+                ) : (
+                  <p className="settings-hint">{t("sidebar.addAccount")}</p>
+                )}
+              </section>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -203,8 +272,8 @@ function RulesManager({ accounts, folders, listRules, saveRule, deleteRule, t }:
       <div className="rule-list">
         {rules.map((r) => (
           <div key={r.id} className="rule-item">
-            <span>{t(`settings.ruleField.${r.field}`)} {t(`settings.ruleOp.${r.operator}`)} "{r.value}" → {t(`settings.ruleAction.${r.action}`)}{r.action === "move-to" ? ` ${r.action_value}` : ""}</span>
-            <button onClick={async () => { await deleteRule(r.id); setRules(await listRules(ruleAccountId)); }}>✕</button>
+            <span>{t(`settings.ruleField.${r.field}`)} {t(`settings.ruleOp.${r.operator}`)} "{r.value}" <LuArrowRight size={12} /> {t(`settings.ruleAction.${r.action}`)}{r.action === "move-to" ? ` ${r.action_value}` : ""}</span>
+            <button onClick={async () => { await deleteRule(r.id); setRules(await listRules(ruleAccountId)); }}><LuX size={12} /></button>
           </div>
         ))}
       </div>
@@ -276,7 +345,7 @@ function FolderMappingManager({ accounts, folders, getFolderMapping, saveFolderM
           </select>
         </div>
       ))}
-      <button className="save-sig-btn" onClick={handleSave}>{t("settings.saveSignature")}</button>
+      <button className="save-sig-btn" onClick={handleSave}>{t("settings.saveFolderMapping")}</button>
     </div>
   );
 }

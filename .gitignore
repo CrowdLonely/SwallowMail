@@ -4,10 +4,12 @@ node_modules/
 # Build output
 dist/
 src-tauri/target/
+src-tauri/gen/schemas/
 
 # IDE
 .idea/
 .vscode/
+.trae/
 *.swp
 *.swo
 
@@ -23,3 +25,9 @@ Thumbs.db
 # Logs
 *.log
 npm-debug.log*
+
+# Test coverage
+coverage/
+
+# Local sandbox permission-repair records (not part of the project)
+.dsh-acl-recovery/
