@@ -6,7 +6,7 @@
 
 **轻量级桌面邮件客户端** — 基于 Tauri 2.0 · React 18 · Rust
 
-多账户管理 · 邮件规则 · 统一收件箱 · 暗色模式 · 本机加密存储
+多账户管理 · 邮件规则 · 统一收件箱 · 草稿与打印 · 托盘常驻 · 暗色模式 · 本机加密存储
 
 [![Tauri](https://img.shields.io/badge/Tauri-2.0-blue?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white)](https://react.dev/)
@@ -39,6 +39,7 @@
 - **多账户支持** — QQ 邮箱、163 邮箱、126 邮箱、Gmail、Outlook 及自定义 IMAP/SMTP
 - **预设配置** — 内置主流邮箱服务商的 IMAP/SMTP 参数，开箱即用
 - **账户编辑** — 修改显示名、密码、服务器配置
+- **OAuth2 授权（后端已实现，界面接入中）** — 微软设备码授权、access token 缓存与过期刷新、refresh token 加密存储均已实现；账户添加界面尚未接入，Outlook 消费级邮箱目前仍提示暂不支持
 
 ### 📨 邮件收发
 - **IMAP 同步** — 文件夹浏览与邮件列表同步
@@ -47,6 +48,9 @@
 - **双密度模式** — 紧凑 / 舒适两种列表密度
 - **安全阅读** — HTML / 纯文本切换，iframe sandbox 隔离渲染
 - **撰写发送** — 附件上传、账户签名自动附加
+- **草稿箱** — 未写完的邮件可保存到账户实际草稿箱（`uid = 0` 纯本地记录），支持续写覆盖与删除，不参与服务器增量同步
+- **收件人补全** — 输入收件人时按历史联系人自动补全，按往来次数排序
+- **打印邮件** — 只输出主题、收发件人与正文，不带侧边栏与邮件列表
 - **邮件操作** — 已读/未读、星标、删除、移动
 
 ### 🧠 高级功能
@@ -57,6 +61,7 @@
 - **文件夹映射** — 自定义 Sent / Drafts / Trash / Junk 对应的服务器文件夹
 - **定时同步** — 可配置同步间隔
 - **桌面通知** — 新邮件系统通知
+- **托盘常驻** — 可设置关闭窗口时隐藏到托盘，隐藏后 IDLE 与定时同步照常运行；托盘菜单提供显示主窗口 / 立即收取 / 退出，托盘图标同步未读数
 
 ### 🔒 安全与性能
 - **密码加密** — AES-256-GCM 加密存储，每次加密使用随机 nonce（密文格式 `aes:<base64(nonce||ciphertext)>`）
@@ -99,6 +104,7 @@
 | SMTP 发送 | `lettre` |
 | 数据库 | `rusqlite` (bundled) |
 | 加密 | `aes-gcm` + `sha2` + `base64` |
+| OAuth2 | `ureq`（微软设备码与 token 端点）+ `sha2` |
 | 密钥保护 | `windows-sys`（DPAPI） |
 | HTML 清洗 | `ammonia` |
 | 异步运行时 | `tokio` |
@@ -229,7 +235,7 @@ npm run tauri build
 # Rust：协议解码、HTML 清洗、加密/迁移、LRU、SQLite 读写
 cd src-tauri && cargo test
 
-# 前端：账户解析、统一收件箱、分页状态
+# 前端：账户解析、统一收件箱、分页状态、草稿、联系人补全、打印
 npm test
 ```
 
@@ -269,6 +275,7 @@ npm test
 
 ## 🗺️ Roadmap
 
+- [ ] Outlook OAuth2 授权界面接入（后端设备码授权与 token 刷新已完成）
 - [ ] 草稿箱自动保存
 - [ ] 邮件标签/分类系统
 - [ ] PGP/MIME 端到端加密
