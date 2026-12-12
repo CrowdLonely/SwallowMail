@@ -8,13 +8,15 @@
 //! - **密钥绑定本机**：随机密钥由 Windows DPAPI 保护后存进 `app_meta`，
 //!   旧版编译期密钥写下的 `aes:` / `enc:` 数据在打开数据库时自动迁移。
 
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::mail::crypto::{self, CryptoError, PasswordCipher, ENCRYPTED_PREFIX, LEGACY_PREFIX};
 use crate::mail::model::{
-    AccountType, Attachment, AuthType, Contact, FolderMapping, MailAccount, MailAddress,
-    MailFolder, MailMessage, MailRule, RuleAction, RuleField, RuleOperator, SpecialUse,
+    AccountType, Attachment, AuthType, Contact, FolderMapping, MailAccount, MailAddress, MailLabel,
+    MailFolder, MailMessage, MailRule, MailTemplate, RemoteImagePolicy, RemoteImageSender,
+    RuleAction, RuleCondition, RuleField, RuleOperator, ScheduledAttachment, ScheduledMail,
+    ScheduledMailRecord, SpecialUse, VirtualFolder,
 };
 use crate::mail::text::{build_preview, escape_like, normalize_subject, PREVIEW_MAX_CHARS};
 
@@ -42,17 +44,77 @@ pub type StoreResult<T> = Result<T, StoreError>;
 
 /// 所有邮件查询共用的列顺序，必须与 [`message_from_row`] 的下标一一对应。
 const MESSAGE_COLUMNS: &str = "id, uid, subject, sender, recipients, date, is_read, is_flagged, \
-                               has_attachments, preview, body_text, body_html, folder_name, attachments, account_id";
+                               has_attachments, preview, body_text, body_html, folder_name, attachments, account_id, bcc, snoozed_until";
+
+/// 带 `m.` 前缀的邮件列清单，供需要 JOIN `folders` 的查询使用（`messages` 必须起别名 `m`）。
+///
+/// 抽成函数是因为「逐列加前缀」这段逻辑在会话、统一收件箱、标签视图、虚拟文件夹四处重复，
+/// 漏改一处就会让列顺序与 [`message_from_row`] 的下标错位，而且错位是静默的。
+fn qualified_message_columns() -> String {
+    MESSAGE_COLUMNS
+        .split(',')
+        .map(|column| format!("m.{}", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 const ACCOUNT_COLUMNS: &str =
     "id, display_name, email_address, account_type, imap_host, imap_port, \
                                smtp_host, smtp_port, username, password, use_ssl, created_at, \
-                               auth_type, refresh_token";
+                               auth_type, refresh_token, aliases";
 
-const RULE_COLUMNS: &str = "id, account_id, field, operator, value, action, action_value, enabled";
+/// 规则表的列顺序，必须与 [`rule_from_row`] 的下标一一对应。
+///
+/// `field` / `operator` / `value` 三列是旧版单条件规则的落库位置，保留不删（Schema 只加不删），
+/// 新版把多条件写进 `conditions` JSON；读取时 `conditions` 为空才回落到旧三列。
+const RULE_COLUMNS: &str =
+    "id, account_id, field, operator, value, action, action_value, enabled, conditions";
+
+/// 虚拟文件夹的列顺序，必须与 [`virtual_folder_from_row`] 的下标一一对应。
+const VIRTUAL_FOLDER_COLUMNS: &str = "id, name, account_id, inbox_only, unread_only, \
+                                      flagged_only, has_attachments_only, label_id, keyword";
 
 fn json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
     serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// FTS5 trigram 分词器按三字符切分，短于此长度的查询在索引里没有词元可匹配，
+/// 必须回落到 LIKE，否则用户搜两个字会得到空结果。
+const FTS_MIN_QUERY_CHARS: usize = 3;
+
+/// 把用户输入包装成 FTS5 短语，内部双引号加倍转义。
+///
+/// 必须用短语而不是裸查询串：裸串里的 `-`、`*`、`OR` 会被当成查询语法，
+/// 用户搜「2024-01」「a OR b」这类内容会搜错甚至直接抛语法错误。
+fn fts_phrase(query: &str) -> String {
+    format!("\"{}\"", query.replace('"', "\"\""))
+}
+
+fn virtual_folder_from_row(row: &Row<'_>) -> rusqlite::Result<VirtualFolder> {
+    Ok(VirtualFolder {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        account_id: row.get(2)?,
+        inbox_only: row.get::<_, i32>(3)? != 0,
+        unread_only: row.get::<_, i32>(4)? != 0,
+        flagged_only: row.get::<_, i32>(5)? != 0,
+        has_attachments_only: row.get::<_, i32>(6)? != 0,
+        label_id: row.get(7)?,
+        keyword: row.get(8)?,
+    })
+}
+
+/// 定时发送任务的列顺序，必须与 [`scheduled_mail_from_row`] 的下标一一对应。
+const SCHEDULED_COLUMNS: &str = "id, account_id, from_addr, to_addrs, cc_addrs, bcc_addrs, \
+                                subject, body_text, body_html, attachments, scheduled_at, \
+                                created_at, status, last_error";
+
+/// 定时时间统一存成「秒级 + Z 结尾」的 RFC 3339。
+///
+/// 长度固定，到期判断可以直接用 SQL 字符串比较；`to_rfc3339` 的纳秒部分变长，
+/// 会让「同一秒内」的比较结果取决于小数位数而不是时间本身。
+fn scheduled_timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 fn parse_account_type(stored: &str) -> AccountType {
@@ -63,7 +125,19 @@ fn parse_account_type(stored: &str) -> AccountType {
         "NetEase126" | "126" => AccountType::NetEase126,
         "Gmail" | "gmail" => AccountType::Gmail,
         "Outlook" | "outlook" => AccountType::Outlook,
+        "Exchange" | "exchange" => AccountType::Exchange,
         _ => AccountType::Imap,
+    }
+}
+
+/// 可选的敏感字段（目前是 refresh token）落库时的统一写法。
+///
+/// 空值必须保持空串：`PasswordCipher::encrypt("")` 会产出 `aes:...` 密文，
+/// 读取时 `is_empty()` 判空失效，会把「没有 token」误判成「有 token」。
+fn encrypt_optional_secret(cipher: &PasswordCipher, value: Option<&str>) -> String {
+    match value {
+        Some(secret) if !secret.is_empty() => cipher.encrypt(secret),
+        _ => String::new(),
     }
 }
 
@@ -74,6 +148,7 @@ fn account_from_row(row: &Row<'_>, cipher: &PasswordCipher) -> rusqlite::Result<
     let password: String = row.get(9)?;
     let auth_type: String = row.get(12)?;
     let refresh_token: String = row.get(13)?;
+    let aliases: String = row.get(14)?;
     Ok(MailAccount {
         id: row.get(0)?,
         display_name: row.get(1)?,
@@ -91,8 +166,15 @@ fn account_from_row(row: &Row<'_>, cipher: &PasswordCipher) -> rusqlite::Result<
         refresh_token: if refresh_token.is_empty() {
             None
         } else {
-            Some(cipher.decrypt_or_plain(&refresh_token))
+            // 兼容历史库：空 token 曾被加密成 `aes:...`，解密后为空串也应视为「没有 token」。
+            let plain = cipher.decrypt_or_plain(&refresh_token);
+            if plain.is_empty() {
+                None
+            } else {
+                Some(plain)
+            }
         },
+        aliases: json_or_default(&aliases),
     })
 }
 
@@ -101,6 +183,8 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
     let recipients: String = row.get(4)?;
     let date: Option<String> = row.get(5)?;
     let attachments: String = row.get(13)?;
+    let bcc: String = row.get(15)?;
+    let snoozed_until: Option<String> = row.get(16)?;
     Ok(MailMessage {
         id: row.get(0)?,
         account_id: row.get(14)?,
@@ -109,6 +193,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
         from: json_or_default(&sender),
         to: json_or_default(&recipients),
         cc: Vec::new(),
+        bcc: json_or_default(&bcc),
         date: date.and_then(|value| value.parse().ok()),
         flags: Vec::new(),
         is_read: row.get::<_, i32>(6)? != 0,
@@ -119,7 +204,47 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
         body_html: row.get(11)?,
         folder: row.get(12)?,
         attachments: json_or_default(&attachments),
+        snoozed_until: snoozed_until.and_then(|value| value.parse().ok()),
+        // 标签不在列清单里，查询结束后由 attach_labels 统一补齐
+        labels: Vec::new(),
     })
+}
+
+/// 定时发送任务的行映射。第二个返回值是完整附件（含 base64 正文），
+/// 列表接口只用第一个返回值里的元数据，调度线程才需要正文。
+fn scheduled_mail_from_row(
+    row: &Row<'_>,
+) -> rusqlite::Result<(ScheduledMail, Vec<ScheduledAttachment>)> {
+    let from: String = row.get(2)?;
+    let to: String = row.get(3)?;
+    let cc: String = row.get(4)?;
+    let bcc: String = row.get(5)?;
+    let attachments_json: String = row.get(9)?;
+    let scheduled_at: String = row.get(10)?;
+    let created_at: String = row.get(11)?;
+    let attachments: Vec<ScheduledAttachment> = json_or_default(&attachments_json);
+    Ok((
+        ScheduledMail {
+            id: row.get(0)?,
+            account_id: row.get(1)?,
+            from: serde_json::from_str(&from).unwrap_or(MailAddress {
+                name: None,
+                address: String::new(),
+            }),
+            to: json_or_default(&to),
+            cc: json_or_default(&cc),
+            bcc: json_or_default(&bcc),
+            subject: row.get(6)?,
+            body_text: row.get(7)?,
+            body_html: row.get(8)?,
+            attachments: attachments.iter().map(ScheduledAttachment::metadata).collect(),
+            scheduled_at: scheduled_at.parse().unwrap_or_else(|_| Utc::now()),
+            created_at: created_at.parse().unwrap_or_else(|_| Utc::now()),
+            status: row.get(12)?,
+            last_error: row.get(13)?,
+        },
+        attachments,
+    ))
 }
 
 fn folder_from_row(row: &Row<'_>) -> rusqlite::Result<MailFolder> {
@@ -149,13 +274,24 @@ fn folder_from_row(row: &Row<'_>) -> rusqlite::Result<MailFolder> {
 fn rule_from_row(row: &Row<'_>) -> rusqlite::Result<MailRule> {
     let field: String = row.get(2)?;
     let operator: String = row.get(3)?;
+    let value: String = row.get(4)?;
     let action: String = row.get(5)?;
+    // 新版多条件写在 conditions JSON；老库这一列是空串，回落到旧的三列单条件
+    let raw_conditions: String = row.get(8)?;
+    let conditions: Vec<RuleCondition> = json_or_default(&raw_conditions);
+    let conditions = if conditions.is_empty() {
+        vec![RuleCondition {
+            field: RuleField::from_key(&field).unwrap_or(RuleField::Subject),
+            operator: RuleOperator::from_key(&operator).unwrap_or(RuleOperator::Contains),
+            value,
+        }]
+    } else {
+        conditions
+    };
     Ok(MailRule {
         id: row.get(0)?,
         account_id: row.get(1)?,
-        field: RuleField::from_key(&field).unwrap_or(RuleField::Subject),
-        operator: RuleOperator::from_key(&operator).unwrap_or(RuleOperator::Contains),
-        value: row.get(4)?,
+        conditions,
         action: RuleAction::from_key(&action).unwrap_or(RuleAction::MoveTo),
         action_value: row.get(6)?,
         enabled: row.get::<_, i32>(7)? != 0,
@@ -340,10 +476,34 @@ impl MailStore {
                 body_text TEXT,
                 body_html TEXT,
                 attachments TEXT NOT NULL DEFAULT '[]',
+                bcc TEXT NOT NULL DEFAULT '[]',
+                snoozed_until TEXT DEFAULT NULL,
                 FOREIGN KEY (account_id) REFERENCES accounts(id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_folder ON messages(account_id, folder_name);
             CREATE INDEX IF NOT EXISTS idx_messages_uid ON messages(account_id, folder_name, uid);
+            -- 全文索引：external content 表，索引数据仍留在 messages 里，只额外存词元表。
+            -- trigram 分词器支持中文子串匹配（unicode61 会把一整段中文当一个词元，搜不到子串）。
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                subject, sender, recipients,
+                content='messages', content_rowid='rowid',
+                tokenize='trigram'
+            );
+            CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts (rowid, subject, sender, recipients)
+                VALUES (new.rowid, new.subject, new.sender, new.recipients);
+            END;
+            CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients)
+                VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients);
+            END;
+            -- 只监听被索引的三列：已读/星标这类高频更新不该触发重新索引
+            CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF subject, sender, recipients ON messages BEGIN
+                INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients)
+                VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients);
+                INSERT INTO messages_fts (rowid, subject, sender, recipients)
+                VALUES (new.rowid, new.subject, new.sender, new.recipients);
+            END;
             CREATE TABLE IF NOT EXISTS rules (
                 id TEXT PRIMARY KEY,
                 account_id TEXT NOT NULL,
@@ -353,7 +513,61 @@ impl MailStore {
                 action TEXT NOT NULL,
                 action_value TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
+                conditions TEXT NOT NULL DEFAULT '[]',
                 FOREIGN KEY (account_id) REFERENCES accounts(id)
+            );
+            CREATE TABLE IF NOT EXISTS mail_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                body_html TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS scheduled_mails (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                from_addr TEXT NOT NULL,
+                to_addrs TEXT NOT NULL,
+                cc_addrs TEXT NOT NULL DEFAULT '[]',
+                bcc_addrs TEXT NOT NULL DEFAULT '[]',
+                subject TEXT NOT NULL DEFAULT '',
+                body_text TEXT NOT NULL DEFAULT '',
+                body_html TEXT,
+                attachments TEXT NOT NULL DEFAULT '[]',
+                scheduled_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (account_id) REFERENCES accounts(id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scheduled_mails_status_time
+                ON scheduled_mails(status, scheduled_at);
+            CREATE TABLE IF NOT EXISTS labels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS message_labels (
+                message_id TEXT NOT NULL,
+                label_id TEXT NOT NULL,
+                PRIMARY KEY (message_id, label_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_message_labels_label
+                ON message_labels(label_id);
+            CREATE TABLE IF NOT EXISTS virtual_folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                account_id TEXT DEFAULT NULL,
+                inbox_only INTEGER NOT NULL DEFAULT 0,
+                unread_only INTEGER NOT NULL DEFAULT 0,
+                flagged_only INTEGER NOT NULL DEFAULT 0,
+                has_attachments_only INTEGER NOT NULL DEFAULT 0,
+                label_id TEXT DEFAULT NULL,
+                keyword TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS remote_image_senders (
+                address TEXT PRIMARY KEY,
+                policy TEXT NOT NULL DEFAULT 'allow'
             );",
         )?;
 
@@ -362,6 +576,16 @@ impl MailStore {
             "messages",
             "attachments",
             "ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.add_column_if_missing(
+            "messages",
+            "bcc",
+            "ALTER TABLE messages ADD COLUMN bcc TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.add_column_if_missing(
+            "messages",
+            "snoozed_until",
+            "ALTER TABLE messages ADD COLUMN snoozed_until TEXT DEFAULT NULL",
         )?;
         self.add_column_if_missing(
             "accounts",
@@ -388,7 +612,35 @@ impl MailStore {
             "refresh_token",
             "ALTER TABLE accounts ADD COLUMN refresh_token TEXT NOT NULL DEFAULT ''",
         )?;
+        self.add_column_if_missing(
+            "accounts",
+            "aliases",
+            "ALTER TABLE accounts ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.add_column_if_missing(
+            "rules",
+            "conditions",
+            "ALTER TABLE rules ADD COLUMN conditions TEXT NOT NULL DEFAULT '[]'",
+        )?;
 
+        // 老库升级：FTS 虚拟表第一次建出来时索引是空的，必须回填一次，
+        // 否则老用户的搜索会从「有结果」突然变成「什么都搜不到」。
+        self.ensure_message_index()?;
+
+        Ok(())
+    }
+
+    /// 首次创建全文索引时把已有邮件回填进去，之后靠 `app_meta` 标记跳过。
+    ///
+    /// 不能靠「FTS 表行数为 0」判断：external content 表的行数来自 `messages`，
+    /// 索引空了照样能读出全部行，判不出索引是否已建。
+    fn ensure_message_index(&self) -> StoreResult<()> {
+        if self.get_meta_string("messages_fts_built")?.is_some() {
+            return Ok(());
+        }
+        self.conn
+            .execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')", [])?;
+        self.set_meta_string("messages_fts_built", "1")?;
         Ok(())
     }
 
@@ -423,8 +675,8 @@ impl MailStore {
         // 本次没有传入的列。
         self.conn
             .execute(
-                "INSERT INTO accounts (id, display_name, email_address, account_type, imap_host, imap_port, smtp_host, smtp_port, username, password, use_ssl, created_at, folder_mapping, auth_type, refresh_token)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}', ?13, ?14)
+                "INSERT INTO accounts (id, display_name, email_address, account_type, imap_host, imap_port, smtp_host, smtp_port, username, password, use_ssl, created_at, folder_mapping, auth_type, refresh_token, aliases)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}', ?13, ?14, ?15)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name,
                     email_address = excluded.email_address,
@@ -437,7 +689,8 @@ impl MailStore {
                     password = excluded.password,
                     use_ssl = excluded.use_ssl,
                     auth_type = excluded.auth_type,
-                    refresh_token = excluded.refresh_token",
+                    refresh_token = excluded.refresh_token,
+                    aliases = excluded.aliases",
                 params![
                     account.id,
                     account.display_name,
@@ -452,8 +705,8 @@ impl MailStore {
                     account.use_ssl as i32,
                     account.created_at.to_rfc3339(),
                     account.auth_type.key(),
-                    self.cipher
-                        .encrypt(account.refresh_token.as_deref().unwrap_or("")),
+                    encrypt_optional_secret(&self.cipher, account.refresh_token.as_deref()),
+                    serde_json::to_string(&account.aliases)?,
                 ],
             )
             ?;
@@ -490,12 +743,30 @@ impl MailStore {
                     self.cipher.encrypt(&account.password),
                     account.use_ssl as i32,
                     account.auth_type.key(),
-                    self.cipher
-                        .encrypt(account.refresh_token.as_deref().unwrap_or("")),
+                    encrypt_optional_secret(&self.cipher, account.refresh_token.as_deref()),
                     account.id,
                 ],
             )
             ?;
+        Ok(())
+    }
+
+    /// 只更新 OAuth2 轮换后的 refresh token，其余字段一律不动。
+    ///
+    /// 微软刷新 access token 时会轮换 refresh token，旧值迟早失效；不回写库的话
+    /// 进程重启后仍读旧值，最终表现为「突然认证失败、只能重新授权」。
+    pub fn set_account_refresh_token(
+        &self,
+        account_id: &str,
+        refresh_token: &str,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE accounts SET refresh_token = ?1 WHERE id = ?2",
+            params![
+                encrypt_optional_secret(&self.cipher, Some(refresh_token)),
+                account_id,
+            ],
+        )?;
         Ok(())
     }
 
@@ -529,6 +800,14 @@ impl MailStore {
 
     pub fn delete_account(&self, account_id: &str) -> StoreResult<()> {
         let tx = self.conn.unchecked_transaction()?;
+        // 邮件删除前先清掉它的标签关联，否则关联会指向已不存在的邮件。
+        // 标签本身是用户自建的全局数据，不随账户删除。
+        tx.execute(
+            "DELETE FROM message_labels WHERE message_id IN (\
+                SELECT id FROM messages WHERE account_id = ?1\
+             )",
+            params![account_id],
+        )?;
         tx.execute(
             "DELETE FROM messages WHERE account_id = ?1",
             params![account_id],
@@ -539,6 +818,16 @@ impl MailStore {
         )?;
         tx.execute(
             "DELETE FROM rules WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM scheduled_mails WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        // 限定该账户的虚拟文件夹跟着删：账户没了，这条视图永远只会是空列表。
+        // 不限定账户的（`account_id IS NULL`）是跨账户视图，必须保留。
+        tx.execute(
+            "DELETE FROM virtual_folders WHERE account_id = ?1",
             params![account_id],
         )?;
         tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
@@ -628,9 +917,19 @@ impl MailStore {
     ///
     /// 服务器重置 `UIDVALIDITY` 后，旧 UID 全部失效：继续沿用本地最大 UID 做增量同步
     /// 会漏掉新 UID 空间里的邮件，或把新旧 UID 混成重复数据。此时必须整目录重拉。
+    /// 只清服务器邮件，`uid = 0` 的本地草稿没有服务器副本，必须保留，
+    /// 否则草稿箱重置时用户未发送的草稿会一并丢失且无法恢复。
     pub fn clear_folder_messages(&self, account_id: &str, folder_name: &str) -> StoreResult<usize> {
+        // 关联表没有外键级联（库未开启 foreign_keys），必须显式清理，否则标签关联会指向已删邮件。
+        // 条件与下面的 DELETE 完全一致，`uid = 0` 的本地草稿及其标签关联都要保留。
+        self.conn.execute(
+            "DELETE FROM message_labels WHERE message_id IN (\
+                SELECT id FROM messages WHERE account_id = ?1 AND folder_name = ?2 AND uid <> 0\
+             )",
+            params![account_id, folder_name],
+        )?;
         let removed = self.conn.execute(
-            "DELETE FROM messages WHERE account_id = ?1 AND folder_name = ?2",
+            "DELETE FROM messages WHERE account_id = ?1 AND folder_name = ?2 AND uid <> 0",
             params![account_id, folder_name],
         )?;
         Ok(removed)
@@ -699,7 +998,46 @@ impl MailStore {
     ) -> StoreResult<Vec<MailMessage>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params, message_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut messages = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        // 标签是纯本地关联表，统一在这里补齐：所有走本函数的查询（列表/搜索/会话/统一收件箱）
+        // 都会带上标签，前端不必为每种列表各发一次标签请求。
+        self.attach_labels(&mut messages)?;
+        Ok(messages)
+    }
+
+    /// 给一批邮件挂上各自的标签 ID。
+    ///
+    /// 用一条 `IN` 查询取全部关联，避免逐封邮件查一次（N+1）。
+    fn attach_labels(&self, messages: &mut [MailMessage]) -> StoreResult<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let placeholders = (1..=messages.len())
+            .map(|index| format!("?{}", index))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, label_id FROM message_labels WHERE message_id IN ({})",
+            placeholders
+        );
+        let ids: Vec<&str> = messages.iter().map(|message| message.id.as_str()).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut grouped: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (message_id, label_id) = row?;
+            grouped.entry(message_id).or_default().push(label_id);
+        }
+        for message in messages.iter_mut() {
+            if let Some(labels) = grouped.remove(&message.id) {
+                message.labels = labels;
+            }
+        }
+        Ok(())
     }
 
     pub fn list_messages(
@@ -739,10 +1077,15 @@ impl MailStore {
 
     pub fn get_message(&self, message_id: &str) -> StoreResult<Option<MailMessage>> {
         let sql = format!("SELECT {} FROM messages WHERE id = ?1", MESSAGE_COLUMNS);
-        Ok(self
+        let mut message = self
             .conn
             .query_row(&sql, params![message_id], message_from_row)
-            .optional()?)
+            .optional()?;
+        if let Some(message) = message.as_mut() {
+            // 单封查询也走同一套标签补齐，否则详情页与列表的标签不一致
+            self.attach_labels(std::slice::from_mut(message))?;
+        }
+        Ok(message)
     }
 
     pub fn get_message_uid_and_folder(
@@ -808,7 +1151,28 @@ impl MailStore {
         Ok(())
     }
 
+    /// 设置或清除稍后提醒时间（`None` 表示取消提醒）。
+    ///
+    /// 纯本地视图状态，不回写服务器：服务器没有 snooze 概念，
+    /// 下次同步也不会覆盖该列（`INSERT OR IGNORE` 不更新已有行）。
+    pub fn set_message_snoozed(
+        &self,
+        message_id: &str,
+        until: Option<&str>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET snoozed_until = ?1 WHERE id = ?2",
+            params![until, message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_message(&self, message_id: &str) -> StoreResult<()> {
+        // 先清标签关联再删邮件：没有外键级联，顺序反了会留下指向空邮件的孤儿关联
+        self.conn.execute(
+            "DELETE FROM message_labels WHERE message_id = ?1",
+            params![message_id],
+        )?;
         self.conn
             .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
         Ok(())
@@ -828,30 +1192,61 @@ impl MailStore {
         query: &str,
         limit: u32,
     ) -> StoreResult<Vec<MailMessage>> {
+        self.search_messages_scoped(Some(account_id), query, limit)
+    }
+
+    /// 跨账户全局搜索：不限定 account_id，命中所有账户已缓存的邮件。
+    pub fn search_all_messages(&self, query: &str, limit: u32) -> StoreResult<Vec<MailMessage>> {
+        self.search_messages_scoped(None, query, limit)
+    }
+
+    /// 搜索的唯一入口：按查询长度决定走 FTS5 还是回落 LIKE，两条路径共用列清单与行映射。
+    fn search_messages_scoped(
+        &self,
+        account_id: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<MailMessage>> {
+        if query.chars().count() >= FTS_MIN_QUERY_CHARS {
+            return self.search_messages_by_fts(account_id, query, limit);
+        }
+        // 一两个字（如「报表」）在 trigram 索引里没有对应词元，走 FTS 必然空结果
+        self.search_messages_by_like(account_id, query, limit)
+    }
+
+    fn search_messages_by_fts(
+        &self,
+        account_id: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<MailMessage>> {
+        // FTS5 的 MATCH 左侧必须是表名本身，不接受 JOIN 别名，所以用子查询取命中 rowid。
+        let sql = format!(
+            "SELECT {} FROM messages m \
+             WHERE (?1 IS NULL OR m.account_id = ?1) \
+             AND m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?2) \
+             ORDER BY m.date DESC LIMIT ?3",
+            qualified_message_columns()
+        );
+        self.query_messages(&sql, params![account_id, fts_phrase(query), limit])
+    }
+
+    fn search_messages_by_like(
+        &self,
+        account_id: Option<&str>,
+        query: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<MailMessage>> {
         // 转义 `%` / `_`：否则搜索 "100%" 会退化成通配符，用户也搜不到字面量百分号。
         let pattern = format!("%{}%", escape_like(query));
         let sql = format!(
             "SELECT {} FROM messages \
-             WHERE account_id = ?1 \
+             WHERE (?1 IS NULL OR account_id = ?1) \
              AND (subject LIKE ?2 ESCAPE '\\' OR sender LIKE ?2 ESCAPE '\\' OR recipients LIKE ?2 ESCAPE '\\') \
              ORDER BY date DESC LIMIT ?3",
             MESSAGE_COLUMNS
         );
         self.query_messages(&sql, params![account_id, pattern, limit])
-    }
-
-    /// 跨账户全局搜索：不限定 account_id，命中所有账户已缓存的邮件。
-    ///
-    /// 与 [`Self::search_messages`] 共用同一套转义与列清单，避免两处 LIKE 规则漂移。
-    pub fn search_all_messages(&self, query: &str, limit: u32) -> StoreResult<Vec<MailMessage>> {
-        let pattern = format!("%{}%", escape_like(query));
-        let sql = format!(
-            "SELECT {} FROM messages \
-             WHERE (subject LIKE ?1 ESCAPE '\\' OR sender LIKE ?1 ESCAPE '\\' OR recipients LIKE ?1 ESCAPE '\\') \
-             ORDER BY date DESC LIMIT ?2",
-            MESSAGE_COLUMNS
-        );
-        self.query_messages(&sql, params![pattern, limit])
     }
 
     /// 从历史邮件的发件人与收件人里聚合联系人，供写信时的收件人自动补全使用。
@@ -917,11 +1312,7 @@ impl MailStore {
         // SQL 里只能做粗糙的 LIKE 预筛，真正的「同一会话」判断放在 Rust 里做归一化比较，
         // 这样 "Re: Re: Fwd: x" 和 "x" 才能归到同一个线程。
         let pattern = format!("%{}%", escape_like(&clean_subject));
-        let columns = MESSAGE_COLUMNS
-            .split(',')
-            .map(|column| format!("m.{}", column.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let columns = qualified_message_columns();
         // 草稿、废纸篓、垃圾邮件里的同主题邮件不属于用户想看的会话，
         // 混进来会让会话视图出现未发送的草稿和被删除的邮件。
         let sql = format!(
@@ -944,11 +1335,7 @@ impl MailStore {
         account_id: &str,
         limit: u32,
     ) -> StoreResult<Vec<MailMessage>> {
-        let columns = MESSAGE_COLUMNS
-            .split(',')
-            .map(|column| format!("m.{}", column.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let columns = qualified_message_columns();
         let sql = format!(
             "SELECT {} FROM messages m \
              INNER JOIN folders f ON m.account_id = f.account_id AND m.folder_name = f.name \
@@ -970,6 +1357,7 @@ impl MailStore {
         subject: &str,
         sender: &str,
         recipients: &str,
+        bcc: Option<&str>,
         body_text: Option<&str>,
         body_html: Option<&str>,
         draft_id: Option<&str>,
@@ -978,12 +1366,14 @@ impl MailStore {
             .map(|text| build_preview(text, PREVIEW_MAX_CHARS))
             .unwrap_or_default();
         let now = Utc::now().to_rfc3339();
+        // 密送地址与收件人一样按 JSON 数组落库；未填时存空数组，读取端无需判空
+        let bcc_json = bcc.unwrap_or("[]");
 
         if let Some(id) = draft_id {
             let updated = self.conn.execute(
-                "UPDATE messages SET subject = ?1, sender = ?2, recipients = ?3, date = ?4, preview = ?5, body_text = ?6, body_html = ?7
-                 WHERE id = ?8 AND account_id = ?9",
-                params![subject, sender, recipients, now, preview, body_text, body_html, id, account_id],
+                "UPDATE messages SET subject = ?1, sender = ?2, recipients = ?3, bcc = ?4, date = ?5, preview = ?6, body_text = ?7, body_html = ?8
+                 WHERE id = ?9 AND account_id = ?10",
+                params![subject, sender, recipients, bcc_json, now, preview, body_text, body_html, id, account_id],
             )?;
             if updated > 0 {
                 return Ok(id.to_string());
@@ -993,8 +1383,8 @@ impl MailStore {
         let id = uuid::Uuid::new_v4().to_string();
         self.conn
             .execute(
-                "INSERT INTO messages (id, account_id, folder_name, uid, subject, sender, recipients, date, is_read, is_flagged, has_attachments, preview, body_text, body_html, attachments)
-                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 1, 0, 0, ?8, ?9, ?10, '[]')",
+                "INSERT INTO messages (id, account_id, folder_name, uid, subject, sender, recipients, bcc, date, is_read, is_flagged, has_attachments, preview, body_text, body_html, attachments)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, 1, 0, 0, ?9, ?10, ?11, '[]')",
                 params![
                     id,
                     account_id,
@@ -1002,6 +1392,7 @@ impl MailStore {
                     subject,
                     sender,
                     recipients,
+                    bcc_json,
                     now,
                     preview,
                     body_text,
@@ -1090,19 +1481,23 @@ impl MailStore {
     }
 
     pub fn save_rule(&self, rule: &MailRule) -> StoreResult<()> {
+        // 多条件写进 conditions；旧的三列同步写第一条条件，让老版本读库时仍有可用值
+        let conditions = serde_json::to_string(&rule.conditions)?;
+        let first = rule.conditions.first();
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO rules (id, account_id, field, operator, value, action, action_value, enabled)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR REPLACE INTO rules (id, account_id, field, operator, value, action, action_value, enabled, conditions)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     rule.id,
                     rule.account_id,
-                    rule.field.key(),
-                    rule.operator.key(),
-                    rule.value,
+                    first.map(|c| c.field.key()).unwrap_or("subject"),
+                    first.map(|c| c.operator.key()).unwrap_or("contains"),
+                    first.map(|c| c.value.as_str()).unwrap_or(""),
                     rule.action.key(),
                     rule.action_value,
                     rule.enabled as i32,
+                    conditions,
                 ],
             )
             ?;
@@ -1135,6 +1530,333 @@ impl MailStore {
         Ok(())
     }
 
+    /// 保存模板：同一 id 再保存即覆盖，供「存为模板」反复改名复用。
+    ///
+    /// 名称是用户在写信窗口里唯一能看到的标识，空名称会让模板无法被选到，
+    /// 因此在落库前拦掉，而不是留一条没有标签的记录。
+    pub fn save_template(&self, template: &MailTemplate) -> StoreResult<()> {
+        if template.name.trim().is_empty() {
+            return Err(StoreError::message("模板名称不能为空"));
+        }
+        self.conn.execute(
+            "INSERT INTO mail_templates (id, name, subject, body_text, body_html)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                subject = excluded.subject,
+                body_text = excluded.body_text,
+                body_html = excluded.body_html",
+            params![
+                template.id,
+                template.name.trim(),
+                template.subject,
+                template.body_text,
+                template.body_html,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_templates(&self) -> StoreResult<Vec<MailTemplate>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, subject, body_text, body_html FROM mail_templates ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MailTemplate {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                subject: row.get(2)?,
+                body_text: row.get(3)?,
+                body_html: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn delete_template(&self, template_id: &str) -> StoreResult<()> {
+        self.conn
+            .execute("DELETE FROM mail_templates WHERE id = ?1", params![template_id])?;
+        Ok(())
+    }
+
+    /// 新建或更新标签。名称是唯一有意义的字段，空名称没有意义，直接拒绝。
+    pub fn save_label(&self, label: &MailLabel) -> StoreResult<()> {
+        let name = label.name.trim();
+        if name.is_empty() {
+            return Err(StoreError::message("标签名称不能为空"));
+        }
+        self.conn.execute(
+            "INSERT INTO labels (id, name, color) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                color = excluded.color",
+            params![label.id, name, label.color.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_labels(&self) -> StoreResult<Vec<MailLabel>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, color FROM labels ORDER BY name")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(MailLabel {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 删除标签，连带清掉它在所有邮件上的关联。
+    pub fn delete_label(&self, label_id: &str) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM message_labels WHERE label_id = ?1",
+            params![label_id],
+        )?;
+        // 引用了该标签的虚拟文件夹不跟着删：文件夹是用户自己搭的视图，删一个标签
+        // 只应让「按标签筛选」这一条条件失效，退回「不限标签」，视图本身保留。
+        tx.execute(
+            "UPDATE virtual_folders SET label_id = NULL WHERE label_id = ?1",
+            params![label_id],
+        )?;
+        tx.execute("DELETE FROM labels WHERE id = ?1", params![label_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 给邮件挂上或摘掉某个标签。
+    ///
+    /// 只有「邮件存在且标签存在」时才写入关联，避免前端传错 ID 时留下孤儿数据；
+    /// 摘除不需要校验，多删一次空关联无害。
+    pub fn set_message_label(
+        &self,
+        message_id: &str,
+        label_id: &str,
+        assigned: bool,
+    ) -> StoreResult<()> {
+        if assigned {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id)
+                 SELECT ?1, ?2
+                 WHERE EXISTS (SELECT 1 FROM messages WHERE id = ?1)
+                   AND EXISTS (SELECT 1 FROM labels WHERE id = ?2)",
+                params![message_id, label_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM message_labels WHERE message_id = ?1 AND label_id = ?2",
+                params![message_id, label_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 按标签列出邮件，跨账户、跨文件夹。
+    ///
+    /// 标签筛选是「找全部打过这个标签的邮件」，不能只过滤当前已加载的一页，
+    /// 所以走独立查询而不是前端过滤。
+    pub fn list_messages_by_label(
+        &self,
+        label_id: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<MailMessage>> {
+        let sql = format!(
+            "SELECT {} FROM messages m \
+             INNER JOIN message_labels l ON m.id = l.message_id \
+             WHERE l.label_id = ?1 \
+             ORDER BY m.date DESC LIMIT ?2",
+            qualified_message_columns()
+        );
+        self.query_messages(&sql, params![label_id, limit])
+    }
+
+    /// 列出全部虚拟文件夹，按名称排序，供侧边栏展示。
+    pub fn list_virtual_folders(&self) -> StoreResult<Vec<VirtualFolder>> {
+        let sql = format!(
+            "SELECT {} FROM virtual_folders ORDER BY name",
+            VIRTUAL_FOLDER_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], virtual_folder_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 新建或覆盖一条虚拟文件夹配置。名称为空直接拒绝：空名称在侧边栏里点不到。
+    pub fn save_virtual_folder(&self, folder: &VirtualFolder) -> StoreResult<()> {
+        let name = folder.name.trim();
+        if name.is_empty() {
+            return Err(StoreError::message("虚拟文件夹名称不能为空"));
+        }
+        self.conn.execute(
+            "INSERT INTO virtual_folders (id, name, account_id, inbox_only, unread_only, \
+             flagged_only, has_attachments_only, label_id, keyword) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, account_id = excluded.account_id, \
+             inbox_only = excluded.inbox_only, unread_only = excluded.unread_only, \
+             flagged_only = excluded.flagged_only, \
+             has_attachments_only = excluded.has_attachments_only, \
+             label_id = excluded.label_id, keyword = excluded.keyword",
+            params![
+                folder.id,
+                name,
+                folder.account_id.as_deref(),
+                folder.inbox_only as i32,
+                folder.unread_only as i32,
+                folder.flagged_only as i32,
+                folder.has_attachments_only as i32,
+                folder.label_id.as_deref(),
+                folder.keyword.trim(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_virtual_folder(&self, folder_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM virtual_folders WHERE id = ?1",
+            params![folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// 列出全部发件人级远程图片记忆，按地址排序。
+    ///
+    /// 表里出现无法识别的策略值时跳过该行：一条脏数据不应该让整个列表读取失败，
+    /// 跳过后该发件人退回「跟随全局」，行为仍然安全。
+    pub fn list_remote_image_senders(&self) -> StoreResult<Vec<RemoteImageSender>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, policy FROM remote_image_senders ORDER BY address")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut senders = Vec::new();
+        for row in rows {
+            let (address, policy) = row?;
+            if let Some(policy) = RemoteImagePolicy::from_key(&policy) {
+                senders.push(RemoteImageSender { address, policy });
+            }
+        }
+        Ok(senders)
+    }
+
+    /// 写入或覆盖某个发件人的远程图片策略。
+    ///
+    /// 地址统一转小写并去空白：邮件头里的地址大小写不固定，不归一化会出现
+    /// 「同一个发件人存了两条记忆、只有一条生效」。
+    pub fn set_remote_image_sender(
+        &self,
+        address: &str,
+        policy: RemoteImagePolicy,
+    ) -> StoreResult<()> {
+        let address = address.trim().to_lowercase();
+        if address.is_empty() {
+            return Err(StoreError::message("发件人地址不能为空"));
+        }
+        self.conn.execute(
+            "INSERT INTO remote_image_senders (address, policy) VALUES (?1, ?2)
+             ON CONFLICT(address) DO UPDATE SET policy = excluded.policy",
+            params![address, policy.key()],
+        )?;
+        Ok(())
+    }
+
+    /// 删除某个发件人的记忆，使其回到「跟随全局」。
+    pub fn clear_remote_image_sender(&self, address: &str) -> StoreResult<()> {
+        let address = address.trim().to_lowercase();
+        self.conn.execute(
+            "DELETE FROM remote_image_senders WHERE address = ?1",
+            params![address],
+        )?;
+        Ok(())
+    }
+
+    /// 按虚拟文件夹的条件列出邮件，跨账户、跨文件夹，实时求值。
+    ///
+    /// 条件全空时等价于「全部邮件」：用户没勾任何条件也应当看到结果，而不是空列表。
+    pub fn list_messages_by_virtual_folder(
+        &self,
+        folder_id: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<MailMessage>> {
+        let folder = match self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM virtual_folders WHERE id = ?1",
+                    VIRTUAL_FOLDER_COLUMNS
+                ),
+                params![folder_id],
+                virtual_folder_from_row,
+            )
+            .optional()?
+        {
+            Some(folder) => folder,
+            // 视图已被删掉（例如另一个窗口刚删）：返回空列表，前端照常渲染空态。
+            None => return Ok(Vec::new()),
+        };
+
+        let mut conditions: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(account_id) = folder.account_id.as_deref() {
+            conditions.push("m.account_id = ?".to_string());
+            values.push(account_id.to_string().into());
+        }
+        if folder.inbox_only {
+            conditions.push("f.special_use = 'Inbox'".to_string());
+        }
+        if folder.unread_only {
+            conditions.push("m.is_read = 0".to_string());
+        }
+        if folder.flagged_only {
+            conditions.push("m.is_flagged = 1".to_string());
+        }
+        if folder.has_attachments_only {
+            conditions.push("m.has_attachments = 1".to_string());
+        }
+        if let Some(label_id) = folder.label_id.as_deref() {
+            conditions.push(
+                "EXISTS (SELECT 1 FROM message_labels vl \
+                 WHERE vl.message_id = m.id AND vl.label_id = ?)"
+                    .to_string(),
+            );
+            values.push(label_id.to_string().into());
+        }
+        let keyword = folder.keyword.trim();
+        if !keyword.is_empty() {
+            // 与列表搜索同一套转义：用户搜 "100%" 时不能退化成通配符。
+            conditions.push(
+                "(m.subject LIKE ? ESCAPE '\\' OR m.sender LIKE ? ESCAPE '\\' \
+                 OR m.recipients LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            let pattern = format!("%{}%", escape_like(keyword));
+            values.push(pattern.clone().into());
+            values.push(pattern.clone().into());
+            values.push(pattern.into());
+        }
+
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        values.push(i64::from(limit).into());
+        // 用 LEFT JOIN 而不是 INNER JOIN：虚拟文件夹是聚合视图，不能因为 `folders`
+        // 表里暂时缺一行就把邮件静默漏掉（`special_use` 为 NULL 时条件自然不成立）。
+        let sql = format!(
+            "SELECT {} FROM messages m \
+             LEFT JOIN folders f ON m.account_id = f.account_id AND m.folder_name = f.name \
+             {} ORDER BY m.date DESC LIMIT ?",
+            qualified_message_columns(),
+            where_clause
+        );
+        self.query_messages(&sql, rusqlite::params_from_iter(values))
+    }
+
     pub fn save_folder_mapping(
         &self,
         account_id: &str,
@@ -1155,6 +1877,142 @@ impl MailStore {
             |row| row.get(0),
         )?;
         Ok(serde_json::from_str(&json)?)
+    }
+
+    /// 读取单个账户。定时发送的调度线程需要重新取账户（含解密后的密码 / refresh token），
+    /// 因此任务表里只存账户 ID，发送前再查一次。
+    pub fn get_account(&self, account_id: &str) -> StoreResult<Option<MailAccount>> {
+        Ok(self
+            .query_accounts(
+                &format!("SELECT {} FROM accounts WHERE id = ?1", ACCOUNT_COLUMNS),
+                params![account_id],
+            )?
+            .into_iter()
+            .next())
+    }
+
+    /// 写入一条定时发送任务。
+    ///
+    /// `id` 由命令层生成；同一 id 重复写入直接报唯一约束冲突，
+    /// 避免「同一封信被安排两次」这类静默覆盖。
+    pub fn insert_scheduled_mail(&self, record: &ScheduledMailRecord) -> StoreResult<()> {
+        let attachments = serde_json::to_string(&record.attachments)?;
+        self.conn.execute(
+            "INSERT INTO scheduled_mails (id, account_id, from_addr, to_addrs, cc_addrs, bcc_addrs, \
+             subject, body_text, body_html, attachments, scheduled_at, created_at, status, last_error) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', '')",
+            params![
+                record.mail.id,
+                record.mail.account_id,
+                serde_json::to_string(&record.mail.from)?,
+                serde_json::to_string(&record.mail.to)?,
+                serde_json::to_string(&record.mail.cc)?,
+                serde_json::to_string(&record.mail.bcc)?,
+                record.mail.subject,
+                record.mail.body_text,
+                record.mail.body_html,
+                attachments,
+                scheduled_timestamp(record.mail.scheduled_at),
+                scheduled_timestamp(record.mail.created_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_scheduled_mails(&self) -> StoreResult<Vec<ScheduledMail>> {
+        let sql = format!(
+            "SELECT {} FROM scheduled_mails ORDER BY scheduled_at",
+            SCHEDULED_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| scheduled_mail_from_row(row).map(|(mail, _)| mail))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 取出所有到期且待发送的任务（含附件正文），供调度线程发送。
+    pub fn due_scheduled_mails(&self) -> StoreResult<Vec<ScheduledMailRecord>> {
+        let sql = format!(
+            "SELECT {} FROM scheduled_mails WHERE status = 'pending' AND scheduled_at <= ?1 \
+             ORDER BY scheduled_at",
+            SCHEDULED_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![scheduled_timestamp(Utc::now())], |row| {
+            scheduled_mail_from_row(row)
+        })?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(mail, attachments)| ScheduledMailRecord { mail, attachments })
+            .collect())
+    }
+
+    /// 发送前把任务标成 `sending`。进程若在发送途中崩溃，启动时由
+    /// [`Self::reset_sending_scheduled_mails`] 归回 `pending`，不会卡死。
+    pub fn mark_scheduled_sending(&self, id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE scheduled_mails SET status = 'sending' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// 发送成功：删除记录。先删后发会在失败时丢内容，因此只能在发送成功之后调用。
+    pub fn delete_scheduled_mail(&self, id: &str) -> StoreResult<()> {
+        self.conn
+            .execute("DELETE FROM scheduled_mails WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 用户主动取消：只允许删除还没开始发送的任务。
+    ///
+    /// 与 [`Self::delete_scheduled_mail`] 分开是必须的：调度线程在发送成功后才删，
+    /// 那时状态正是 `sending`；用户取消若也能删 `sending`，会出现「点了取消但邮件已发出」
+    /// 的静默不一致，用户会以为邮件没发。
+    pub fn cancel_scheduled_mail(&self, id: &str) -> StoreResult<()> {
+        let deleted = self.conn.execute(
+            "DELETE FROM scheduled_mails WHERE id = ?1 AND status <> 'sending'",
+            params![id],
+        )?;
+        if deleted == 0 {
+            return Err(StoreError::message("该定时邮件正在发送中，无法取消"));
+        }
+        Ok(())
+    }
+
+    /// 发送失败：保留记录并写清原因，用户可在待发送列表里看到并手动处理。
+    pub fn mark_scheduled_failed(&self, id: &str, error: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE scheduled_mails SET status = 'failed', last_error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        Ok(())
+    }
+
+    /// 把失败任务改回待发送并立即重试（`scheduled_at` 设为 `at`）。
+    ///
+    /// 只接受 `failed` 状态：对 `pending` 调用会让用户以为「立即发送」生效，
+    /// 实际只是把时间改到当前，语义含糊。
+    pub fn retry_scheduled_mail(&self, id: &str, at: DateTime<Utc>) -> StoreResult<()> {
+        let updated = self.conn.execute(
+            "UPDATE scheduled_mails SET status = 'pending', last_error = '', scheduled_at = ?1 \
+             WHERE id = ?2 AND status = 'failed'",
+            params![scheduled_timestamp(at), id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::message("只有发送失败的任务可以重试"));
+        }
+        Ok(())
+    }
+
+    /// 把上次异常退出残留的 `sending` 记录归回 `pending`。
+    ///
+    /// 只能在启动时调用一次：轮询过程中调用会把正在发送的任务重置成待发送，导致重复发送。
+    pub fn reset_sending_scheduled_mails(&self) -> StoreResult<usize> {
+        Ok(self.conn.execute(
+            "UPDATE scheduled_mails SET status = 'pending' WHERE status = 'sending'",
+            [],
+        )?)
     }
 }
 
@@ -1184,6 +2042,7 @@ mod tests {
             created_at: Utc::now(),
             auth_type: AuthType::Password,
             refresh_token: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -1203,6 +2062,7 @@ mod tests {
                 address: "me@example.com".to_string(),
             }],
             cc: Vec::new(),
+            bcc: Vec::new(),
             date: Some(Utc.with_ymd_and_hms(2026, 1, day, 9, 0, 0).unwrap()),
             flags: Vec::new(),
             is_read: false,
@@ -1212,6 +2072,8 @@ mod tests {
             body_text: None,
             body_html: None,
             attachments: Vec::new(),
+            snoozed_until: None,
+            labels: Vec::new(),
         }
     }
 
@@ -1219,6 +2081,29 @@ mod tests {
         let account = sample_account("acc-1");
         store.save_account(&account).expect("保存账户");
         account
+    }
+
+    /// 单条件规则的测试构造器，避免每个用例都手写整个结构体。
+    fn rule(
+        id: &str,
+        field: RuleField,
+        operator: RuleOperator,
+        value: &str,
+        action: RuleAction,
+        enabled: bool,
+    ) -> MailRule {
+        MailRule {
+            id: id.to_string(),
+            account_id: "acc-1".to_string(),
+            conditions: vec![RuleCondition {
+                field,
+                operator,
+                value: value.to_string(),
+            }],
+            action,
+            action_value: String::new(),
+            enabled,
+        }
     }
 
     fn seed_folder(store: &MailStore, name: &str, special_use: Option<SpecialUse>) {
@@ -1292,6 +2177,72 @@ mod tests {
         assert_eq!(loaded.auth_type, AuthType::Password);
         assert!(loaded.refresh_token.is_none());
         assert_eq!(loaded.id, account.id);
+
+        let stored: String = store
+            .conn
+            .query_row(
+                "SELECT refresh_token FROM accounts WHERE id = 'acc-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("读取原始 token 列");
+        assert!(
+            stored.is_empty(),
+            "没有 token 时必须存空串，不能把空串加密成密文"
+        );
+    }
+
+    #[test]
+    fn legacy_encrypted_empty_refresh_token_reads_as_none() {
+        let store = store();
+        seed_account(&store);
+        // 模拟旧版本落库：空 token 也被加密成 `aes:...`
+        store
+            .conn
+            .execute(
+                "UPDATE accounts SET refresh_token = ?1 WHERE id = 'acc-1'",
+                params![store.cipher.encrypt("")],
+            )
+            .expect("写入旧密文");
+
+        let loaded = &store.list_accounts().expect("列出账户")[0];
+        assert!(
+            loaded.refresh_token.is_none(),
+            "历史库里的加密空串也必须读成 None"
+        );
+    }
+
+    #[test]
+    fn set_account_refresh_token_only_touches_token() {
+        // 服务商轮换 refresh token 后只回写这一列，不能顺手覆盖密码、显示名等字段
+        let store = store();
+        let mut account = sample_account("acc-oauth");
+        account.account_type = AccountType::Outlook;
+        account.auth_type = AuthType::OAuth2;
+        account.password = String::new();
+        account.refresh_token = Some("refresh-old".to_string());
+        store.save_account(&account).expect("保存");
+
+        store
+            .set_account_refresh_token("acc-oauth", "refresh-new")
+            .expect("回写");
+
+        let loaded = &store.list_accounts().expect("列出账户")[0];
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh-new"));
+        assert_eq!(loaded.display_name, account.display_name);
+        assert_eq!(loaded.username, account.username);
+        assert_eq!(loaded.imap_host, account.imap_host);
+
+        let stored: String = store
+            .conn
+            .query_row(
+                "SELECT refresh_token FROM accounts WHERE id = 'acc-oauth'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("读取原始 token 列");
+        assert!(stored.starts_with(ENCRYPTED_PREFIX), "轮换后的 token 也必须加密落库");
+        assert!(!stored.contains("refresh-new"));
     }
 
     #[test]
@@ -1426,7 +2377,17 @@ mod tests {
 
         let store = MailStore::from_connection(conn).expect("迁移应成功");
         assert!(store.column_exists("messages", "attachments").unwrap());
+        assert!(store.column_exists("messages", "bcc").unwrap());
+        assert!(store.column_exists("messages", "snoozed_until").unwrap());
         assert!(store.column_exists("accounts", "folder_mapping").unwrap());
+        assert!(store.column_exists("accounts", "aliases").unwrap());
+
+        // 新增的表靠 CREATE TABLE IF NOT EXISTS 补出，老库升级后必须同样可用
+        let template_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM mail_templates", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(template_count, 0);
 
         // 迁移后老表可正常读写
         seed_account(&store);
@@ -1535,6 +2496,7 @@ mod tests {
                 "初稿",
                 "[]",
                 "[]",
+                None,
                 Some("第一版正文"),
                 None,
                 None,
@@ -1553,6 +2515,7 @@ mod tests {
                 "改过的主题",
                 "[]",
                 "[]",
+                None,
                 Some("第二版正文"),
                 Some("<p>第二版正文</p>"),
                 Some(&id),
@@ -1568,6 +2531,30 @@ mod tests {
     }
 
     #[test]
+    fn save_draft_persists_bcc_and_reads_it_back() {
+        let store = store();
+        seed_account(&store);
+        let bcc = r#"[{"name":null,"address":"secret@example.com"}]"#;
+        let id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "密送草稿",
+                "[]",
+                "[]",
+                Some(bcc),
+                Some("正文"),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let draft = store.get_message(&id).unwrap().expect("草稿应写入");
+        assert_eq!(draft.bcc.len(), 1, "密送地址应随草稿落库并回读");
+        assert_eq!(draft.bcc[0].address, "secret@example.com");
+    }
+
+    #[test]
     fn save_draft_with_stale_id_inserts_new_row() {
         let store = store();
         seed_account(&store);
@@ -1578,6 +2565,7 @@ mod tests {
                 "草稿",
                 "[]",
                 "[]",
+                None,
                 Some("正文"),
                 None,
                 Some("不存在的草稿 id"),
@@ -1719,6 +2707,116 @@ mod tests {
         let underscore = store.search_messages("acc-1", "_a_", 50).unwrap();
         assert_eq!(underscore.len(), 1);
         assert_eq!(underscore[0].id, "m-3");
+    }
+
+    /// 直接查 FTS 索引而不是查 messages：external content 表的行数来自 messages，
+    /// 索引空了照样读得出全部行，只有 MATCH 才能证明词元真的写进了索引。
+    fn fts_hits(store: &MailStore, query: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?1",
+                params![fts_phrase(query)],
+                |row| row.get(0),
+            )
+            .expect("查询 FTS 索引")
+    }
+
+    #[test]
+    fn fts_index_tracks_insert_update_and_delete() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "季度汇报", 1)])
+            .unwrap();
+        assert_eq!(fts_hits(&store, "季度汇"), 1, "写入后索引应含该子串");
+
+        // 改主题（草稿覆盖走的就是这条 UPDATE 路径）：旧词元必须删掉，新词元必须写入
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET subject = '年度总结' WHERE id = 'm-1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(fts_hits(&store, "季度汇"), 0, "旧主题的词元应已移除");
+        assert_eq!(fts_hits(&store, "年度总"), 1, "新主题的词元应已写入");
+
+        store.delete_message("m-1").unwrap();
+        assert_eq!(fts_hits(&store, "年度总"), 0, "删除后索引条目应一并移除");
+    }
+
+    #[test]
+    fn search_uses_fts_for_long_queries_and_like_for_short_ones() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages(
+                "acc-1",
+                "INBOX",
+                &[
+                    sample_message("m-1", 1, "项目进度汇报", 1),
+                    sample_message("m-2", 2, "季度总结", 2),
+                ],
+            )
+            .unwrap();
+
+        // 三字子串走 trigram 索引
+        assert_eq!(store.search_messages("acc-1", "进度汇", 10).unwrap().len(), 1);
+        // 两字、一字在 trigram 里没有词元，必须回落 LIKE 才搜得到
+        assert_eq!(store.search_messages("acc-1", "进度", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("acc-1", "汇", 10).unwrap().len(), 1);
+        assert!(store.search_messages("acc-1", "不相关", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_treats_fts_operators_as_literal_text() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "发布 2024-01 版本", 1)])
+            .unwrap();
+
+        // 裸查询串里 `-` 是 NOT 语法，包成短语后按字面量子串匹配
+        let hits = store.search_messages("acc-1", "2024-01", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // 输入里的双引号不能把查询串截断成另一条语句
+        assert!(store
+            .search_messages("acc-1", "2024\" OR \"01", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ensure_message_index_backfills_once_after_upgrade() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "历史邮件", 1)])
+            .unwrap();
+
+        // 模拟「虚拟表刚建出来、索引还是空的」升级场景
+        store
+            .conn
+            .execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])
+            .unwrap();
+        store
+            .conn
+            .execute("DELETE FROM app_meta WHERE key = 'messages_fts_built'", [])
+            .unwrap();
+        assert_eq!(fts_hits(&store, "历史邮"), 0, "清空索引后应搜不到");
+
+        store.ensure_message_index().unwrap();
+        assert_eq!(fts_hits(&store, "历史邮"), 1, "回填后应能搜到");
+
+        // 已标记过就不再重复回填：再次清空索引，调用后仍为空
+        store
+            .conn
+            .execute("INSERT INTO messages_fts (messages_fts) VALUES ('delete-all')", [])
+            .unwrap();
+        store.ensure_message_index().unwrap();
+        assert_eq!(fts_hits(&store, "历史邮"), 0, "已建过索引时不应无条件重建");
     }
 
     #[test]
@@ -1922,6 +3020,42 @@ mod tests {
     }
 
     #[test]
+    fn clear_folder_messages_keeps_local_drafts() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "Drafts", Some(SpecialUse::Drafts));
+        store
+            .save_messages(
+                "acc-1",
+                "Drafts",
+                &[sample_message("m-server", 7, "服务器上的草稿", 1)],
+            )
+            .unwrap();
+        let draft_id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "本地草稿",
+                "[]",
+                "[]",
+                None,
+                Some("正文"),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let removed = store.clear_folder_messages("acc-1", "Drafts").unwrap();
+
+        assert_eq!(removed, 1, "只应清掉服务器上的那条邮件");
+        assert!(store.get_message("m-server").unwrap().is_none());
+        let drafts = store.list_messages("acc-1", "Drafts", 10, 0).unwrap();
+        assert_eq!(drafts.len(), 1, "本地草稿必须保留");
+        assert_eq!(drafts[0].id, draft_id);
+        assert_eq!(drafts[0].uid, 0, "草稿是纯本地记录");
+    }
+
+    #[test]
     fn toggle_flag_and_delete_message() {
         let store = store();
         seed_account(&store);
@@ -1934,6 +3068,81 @@ mod tests {
 
         store.delete_message("m-1").unwrap();
         assert!(store.get_message("m-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn snooze_message_persists_until_and_clears_it() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages(
+                "acc-1",
+                "INBOX",
+                &[
+                    sample_message("m-1", 1, "稍后提醒", 1),
+                    sample_message("m-2", 2, "不受影响", 1),
+                ],
+            )
+            .unwrap();
+
+        // 新邮件默认没有提醒时间，不能凭空出现一个非 None 值
+        assert!(store
+            .get_message("m-1")
+            .unwrap()
+            .unwrap()
+            .snoozed_until
+            .is_none());
+
+        store
+            .set_message_snoozed("m-1", Some("2026-12-11T09:00:00+00:00"))
+            .unwrap();
+        let snoozed = store.get_message("m-1").unwrap().unwrap().snoozed_until;
+        assert!(snoozed.is_some());
+        assert_eq!(
+            snoozed.unwrap().to_rfc3339(),
+            "2026-12-11T09:00:00+00:00",
+            "提醒时间应按原样回读，不能被时区或格式改写"
+        );
+        // 只影响目标邮件，其余邮件保持未提醒
+        assert!(store
+            .get_message("m-2")
+            .unwrap()
+            .unwrap()
+            .snoozed_until
+            .is_none());
+
+        store.set_message_snoozed("m-1", None).unwrap();
+        assert!(store
+            .get_message("m-1")
+            .unwrap()
+            .unwrap()
+            .snoozed_until
+            .is_none());
+    }
+
+    #[test]
+    fn snooze_survives_duplicate_save_from_sync() {
+        // 同步是 INSERT OR IGNORE，重复写入同一封邮件不应覆盖本地提醒时间，
+        // 否则每次刷新收件箱都会把「稍后提醒」清空。
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "稍后提醒", 1)])
+            .unwrap();
+        store
+            .set_message_snoozed("m-1", Some("2026-12-11T09:00:00+00:00"))
+            .unwrap();
+
+        let saved = store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "稍后提醒", 1)])
+            .unwrap();
+        assert_eq!(saved, 0, "重复邮件不应新增行");
+        assert!(store
+            .get_message("m-1")
+            .unwrap()
+            .unwrap()
+            .snoozed_until
+            .is_some());
     }
 
     #[test]
@@ -2034,9 +3243,18 @@ mod tests {
         let rule = MailRule {
             id: "rule-1".to_string(),
             account_id: "acc-1".to_string(),
-            field: RuleField::From,
-            operator: RuleOperator::EndsWith,
-            value: "@example.com".to_string(),
+            conditions: vec![
+                RuleCondition {
+                    field: RuleField::From,
+                    operator: RuleOperator::EndsWith,
+                    value: "@example.com".to_string(),
+                },
+                RuleCondition {
+                    field: RuleField::Subject,
+                    operator: RuleOperator::Contains,
+                    value: "账单".to_string(),
+                },
+            ],
             action: RuleAction::MoveTo,
             action_value: "Archive".to_string(),
             enabled: true,
@@ -2045,10 +3263,35 @@ mod tests {
 
         let loaded = store.list_rules("acc-1").unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].field, RuleField::From);
-        assert_eq!(loaded[0].operator, RuleOperator::EndsWith);
+        assert_eq!(loaded[0].conditions.len(), 2);
+        assert_eq!(loaded[0].conditions[0].field, RuleField::From);
+        assert_eq!(loaded[0].conditions[0].operator, RuleOperator::EndsWith);
+        assert_eq!(loaded[0].conditions[1].field, RuleField::Subject);
         assert_eq!(loaded[0].action, RuleAction::MoveTo);
         assert_eq!(loaded[0].action_value, "Archive");
+    }
+
+    #[test]
+    fn legacy_single_condition_rows_fall_back_to_legacy_columns() {
+        let store = store();
+        seed_account(&store);
+        // 模拟老库：conditions 列是空串，只有旧的三列
+        store
+            .conn
+            .execute(
+                "INSERT INTO rules (id, account_id, field, operator, value, action, action_value, enabled, conditions)
+                 VALUES ('legacy', 'acc-1', 'from', 'equals', 'a@b.c', 'mark-read', '', 1, '')",
+                [],
+            )
+            .unwrap();
+
+        let loaded = store.list_rules("acc-1").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].conditions.len(), 1);
+        assert_eq!(loaded[0].conditions[0].field, RuleField::From);
+        assert_eq!(loaded[0].conditions[0].operator, RuleOperator::Equals);
+        assert_eq!(loaded[0].conditions[0].value, "a@b.c");
+        assert_eq!(loaded[0].action, RuleAction::MarkRead);
     }
 
     #[test]
@@ -2057,16 +3300,14 @@ mod tests {
         seed_account(&store);
         for (id, enabled) in [("r-1", true), ("r-2", false)] {
             store
-                .save_rule(&MailRule {
-                    id: id.to_string(),
-                    account_id: "acc-1".to_string(),
-                    field: RuleField::Subject,
-                    operator: RuleOperator::Contains,
-                    value: "账单".to_string(),
-                    action: RuleAction::MarkRead,
-                    action_value: String::new(),
+                .save_rule(&rule(
+                    id,
+                    RuleField::Subject,
+                    RuleOperator::Contains,
+                    "账单",
+                    RuleAction::MarkRead,
                     enabled,
-                })
+                ))
                 .unwrap();
         }
         let applicable = store.get_applicable_rules("acc-1").unwrap();
@@ -2081,16 +3322,14 @@ mod tests {
         seed_account(&store);
         for id in ["r-1", "r-2"] {
             store
-                .save_rule(&MailRule {
-                    id: id.to_string(),
-                    account_id: "acc-1".to_string(),
-                    field: RuleField::Subject,
-                    operator: RuleOperator::Contains,
-                    value: "x".to_string(),
-                    action: RuleAction::Delete,
-                    action_value: String::new(),
-                    enabled: true,
-                })
+                .save_rule(&rule(
+                    id,
+                    RuleField::Subject,
+                    RuleOperator::Contains,
+                    "x",
+                    RuleAction::Delete,
+                    true,
+                ))
                 .unwrap();
         }
         store.delete_rule("r-1").unwrap();
@@ -2117,6 +3356,611 @@ mod tests {
     }
 
     #[test]
+    fn template_roundtrip_and_overwrite_by_same_id() {
+        let store = store();
+        let template = MailTemplate {
+            id: "t-1".to_string(),
+            name: "  报价回复  ".to_string(),
+            subject: "关于报价".to_string(),
+            body_text: "感谢咨询".to_string(),
+            body_html: String::new(),
+        };
+        store.save_template(&template).unwrap();
+
+        let loaded = store.list_templates().unwrap();
+        assert_eq!(loaded.len(), 1);
+        // 名称首尾空白在落库前被去掉，否则列表里会出现看不见的空隙
+        assert_eq!(loaded[0].name, "报价回复");
+        assert_eq!(loaded[0].subject, "关于报价");
+        assert_eq!(loaded[0].body_text, "感谢咨询");
+
+        // 同一 id 再存必须覆盖而不是产生第二条
+        store
+            .save_template(&MailTemplate {
+                id: "t-1".to_string(),
+                name: "报价回复（新版）".to_string(),
+                subject: "更新后的主题".to_string(),
+                body_text: String::new(),
+                body_html: "<p>富文本正文</p>".to_string(),
+            })
+            .unwrap();
+        let loaded = store.list_templates().unwrap();
+        assert_eq!(loaded.len(), 1, "同 id 保存不应新增记录");
+        assert_eq!(loaded[0].name, "报价回复（新版）");
+        assert_eq!(loaded[0].body_text, "", "覆盖后旧纯文本正文必须清空");
+        assert_eq!(loaded[0].body_html, "<p>富文本正文</p>");
+    }
+
+    #[test]
+    fn template_with_blank_name_is_rejected() {
+        let store = store();
+        let err = store
+            .save_template(&MailTemplate {
+                id: "t-blank".to_string(),
+                name: "   ".to_string(),
+                subject: "主题".to_string(),
+                body_text: "正文".to_string(),
+                body_html: String::new(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("模板名称不能为空"));
+        assert!(store.list_templates().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_template_removes_only_target() {
+        let store = store();
+        for (id, name) in [("t-1", "甲"), ("t-2", "乙")] {
+            store
+                .save_template(&MailTemplate {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    subject: String::new(),
+                    body_text: String::new(),
+                    body_html: String::new(),
+                })
+                .unwrap();
+        }
+        store.delete_template("t-1").unwrap();
+        let remaining = store.list_templates().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "t-2");
+    }
+
+    #[test]
+    fn label_roundtrip_and_assign_shows_on_message() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "带标签的邮件", 1)])
+            .unwrap();
+
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "  重要客户  ".to_string(),
+                color: " #ff0000 ".to_string(),
+            })
+            .unwrap();
+        // 名称与颜色都在落库前 trim，否则列表里会出现看不见的空白差异
+        let labels = store.list_labels().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].name, "重要客户");
+        assert_eq!(labels[0].color, "#ff0000");
+
+        store.set_message_label("m-1", "l-1", true).unwrap();
+        let message = store.get_message("m-1").unwrap().unwrap();
+        assert_eq!(message.labels, vec!["l-1".to_string()], "列表查询要带上标签");
+
+        // 标签筛选是跨账户独立查询，不依赖当前已加载的一页
+        let by_label = store.list_messages_by_label("l-1", 10).unwrap();
+        assert_eq!(by_label.len(), 1);
+        assert_eq!(by_label[0].id, "m-1");
+
+        // 重复绑定是幂等的，不会产生第二条关联
+        store.set_message_label("m-1", "l-1", true).unwrap();
+        assert_eq!(store.list_messages_by_label("l-1", 10).unwrap().len(), 1);
+
+        store.set_message_label("m-1", "l-1", false).unwrap();
+        assert!(store.get_message("m-1").unwrap().unwrap().labels.is_empty());
+        assert!(store.list_messages_by_label("l-1", 10).unwrap().is_empty());
+    }
+
+    fn sample_virtual_folder(id: &str) -> VirtualFolder {
+        VirtualFolder {
+            id: id.to_string(),
+            name: "重要未读".to_string(),
+            account_id: None,
+            inbox_only: false,
+            unread_only: false,
+            flagged_only: false,
+            has_attachments_only: false,
+            label_id: None,
+            keyword: String::new(),
+        }
+    }
+
+    #[test]
+    fn virtual_folder_roundtrip_keeps_conditions() {
+        let store = store();
+        let mut folder = sample_virtual_folder("vf-1");
+        folder.name = "  客户未读  ".to_string();
+        folder.account_id = Some("acc-1".to_string());
+        folder.inbox_only = true;
+        folder.unread_only = true;
+        folder.flagged_only = true;
+        folder.has_attachments_only = true;
+        folder.label_id = Some("l-1".to_string());
+        folder.keyword = "  发票  ".to_string();
+        store.save_virtual_folder(&folder).unwrap();
+
+        let loaded = store.list_virtual_folders().unwrap();
+        assert_eq!(loaded.len(), 1);
+        // 名称与关键词落库前 trim：否则侧边栏显示与关键词匹配都会带上看不见的空白
+        assert_eq!(loaded[0].name, "客户未读");
+        assert_eq!(loaded[0].keyword, "发票");
+        assert_eq!(loaded[0].account_id.as_deref(), Some("acc-1"));
+        assert!(loaded[0].inbox_only);
+        assert!(loaded[0].has_attachments_only);
+
+        // 同一 ID 再存一次是覆盖而不是插入第二条
+        let mut same = loaded[0].clone();
+        same.unread_only = false;
+        store.save_virtual_folder(&same).unwrap();
+        let reloaded = store.list_virtual_folders().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert!(!reloaded[0].unread_only);
+
+        store.delete_virtual_folder("vf-1").unwrap();
+        assert!(store.list_virtual_folders().unwrap().is_empty());
+        // 视图被删后再查它的邮件不应报错，返回空列表让前端渲染空态
+        assert!(store
+            .list_messages_by_virtual_folder("vf-1", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn virtual_folder_without_conditions_lists_every_message() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        seed_folder(&store, "Sent", Some(SpecialUse::Sent));
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "收件箱邮件", 1)])
+            .unwrap();
+        store
+            .save_messages("acc-1", "Sent", &[sample_message("m-2", 2, "已发送邮件", 2)])
+            .unwrap();
+        store
+            .save_virtual_folder(&sample_virtual_folder("vf-all"))
+            .unwrap();
+
+        // 条件全空 = 全部邮件，跨文件夹；不是空列表
+        let messages = store
+            .list_messages_by_virtual_folder("vf-all", 10)
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, "m-2", "按日期倒序");
+    }
+
+    #[test]
+    fn virtual_folder_combines_conditions_and_escapes_keyword() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        seed_folder(&store, "Sent", Some(SpecialUse::Sent));
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "客户".to_string(),
+                color: String::new(),
+            })
+            .unwrap();
+
+        let mut unread_with_attachment = sample_message("m-1", 1, "进度 100% 完成", 1);
+        unread_with_attachment.has_attachments = true;
+        let mut read_message = sample_message("m-2", 2, "进度 100% 完成", 2);
+        read_message.is_read = true;
+        let mut sent_message = sample_message("m-3", 3, "已发送", 3);
+        sent_message.folder = "Sent".to_string();
+        store
+            .save_messages("acc-1", "INBOX", &[unread_with_attachment, read_message])
+            .unwrap();
+        store.save_messages("acc-1", "Sent", &[sent_message]).unwrap();
+        store.set_message_label("m-2", "l-1", true).unwrap();
+
+        let mut inbox_unread = sample_virtual_folder("vf-1");
+        inbox_unread.inbox_only = true;
+        inbox_unread.unread_only = true;
+        store.save_virtual_folder(&inbox_unread).unwrap();
+        let messages = store.list_messages_by_virtual_folder("vf-1", 10).unwrap();
+        // 只看收件箱 + 只看未读：已发送与已读都被排除
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "m-1");
+
+        let mut attachment_only = sample_virtual_folder("vf-2");
+        attachment_only.has_attachments_only = true;
+        store.save_virtual_folder(&attachment_only).unwrap();
+        let messages = store.list_messages_by_virtual_folder("vf-2", 10).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "m-1");
+
+        let mut by_label = sample_virtual_folder("vf-3");
+        by_label.label_id = Some("l-1".to_string());
+        store.save_virtual_folder(&by_label).unwrap();
+        let messages = store.list_messages_by_virtual_folder("vf-3", 10).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "m-2");
+
+        let mut by_keyword = sample_virtual_folder("vf-4");
+        by_keyword.keyword = "100%".to_string();
+        store.save_virtual_folder(&by_keyword).unwrap();
+        let messages = store.list_messages_by_virtual_folder("vf-4", 10).unwrap();
+        // `%` 必须被转义成字面量：否则 "100%" 会退化成通配符，连 "已发送" 也命中
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|message| message.id != "m-3"));
+
+        let mut other_account = sample_virtual_folder("vf-5");
+        other_account.account_id = Some("acc-missing".to_string());
+        store.save_virtual_folder(&other_account).unwrap();
+        assert!(store
+            .list_messages_by_virtual_folder("vf-5", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn delete_label_detaches_virtual_folder_instead_of_removing_it() {
+        let store = store();
+        let mut folder = sample_virtual_folder("vf-1");
+        folder.label_id = Some("l-1".to_string());
+        store.save_virtual_folder(&folder).unwrap();
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "客户".to_string(),
+                color: String::new(),
+            })
+            .unwrap();
+
+        store.delete_label("l-1").unwrap();
+        // 视图是用户自己搭的，删标签只让这一条条件失效，不该把整个视图删掉
+        let folders = store.list_virtual_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].label_id.is_none());
+    }
+
+    #[test]
+    fn label_with_blank_name_is_rejected() {
+        let store = store();
+        let err = store
+            .save_label(&MailLabel {
+                id: "l-blank".to_string(),
+                name: "   ".to_string(),
+                color: String::new(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("标签名称不能为空"));
+        assert!(store.list_labels().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_image_sender_roundtrip_and_overwrites_policy() {
+        let store = store();
+        // 地址大小写与空白都要归一化：邮件头里同一个发件人可能写成不同大小写，
+        // 不归一化就会存成两条记忆，其中一条永远不生效
+        store
+            .set_remote_image_sender("  Tracker@Example.COM ", RemoteImagePolicy::Allow)
+            .unwrap();
+        let senders = store.list_remote_image_senders().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].address, "tracker@example.com");
+        assert_eq!(senders[0].policy, RemoteImagePolicy::Allow);
+
+        // 同一地址再写一次是覆盖而不是插入第二条
+        store
+            .set_remote_image_sender("tracker@example.com", RemoteImagePolicy::Block)
+            .unwrap();
+        let senders = store.list_remote_image_senders().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].policy, RemoteImagePolicy::Block);
+
+        // 删除记忆 = 回到「跟随全局」，不影响其他发件人
+        store
+            .set_remote_image_sender("friend@example.com", RemoteImagePolicy::Allow)
+            .unwrap();
+        store.clear_remote_image_sender("TRACKER@example.com").unwrap();
+        let senders = store.list_remote_image_senders().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].address, "friend@example.com");
+    }
+
+    #[test]
+    fn remote_image_sender_rejects_blank_address() {
+        let store = store();
+        let err = store
+            .set_remote_image_sender("   ", RemoteImagePolicy::Allow)
+            .unwrap_err();
+        assert!(err.to_string().contains("发件人地址不能为空"));
+        assert!(store.list_remote_image_senders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_image_sender_skips_unknown_policy_rows() {
+        let store = store();
+        // 脏数据（未知策略值）跳过该行而不是整表报错，该发件人退回跟随全局
+        store
+            .conn
+            .execute(
+                "INSERT INTO remote_image_senders (address, policy) VALUES ('bad@example.com', 'weird')",
+                [],
+            )
+            .unwrap();
+        store
+            .set_remote_image_sender("ok@example.com", RemoteImagePolicy::Block)
+            .unwrap();
+        let senders = store.list_remote_image_senders().unwrap();
+        assert_eq!(senders.len(), 1);
+        assert_eq!(senders[0].address, "ok@example.com");
+    }
+
+    #[test]
+    fn set_message_label_ignores_unknown_ids() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "邮件", 1)])
+            .unwrap();
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "标签".to_string(),
+                color: String::new(),
+            })
+            .unwrap();
+
+        // 邮件或标签任一不存在时不写关联，避免前端传错 ID 留下孤儿数据
+        store.set_message_label("m-missing", "l-1", true).unwrap();
+        store.set_message_label("m-1", "l-missing", true).unwrap();
+        assert!(store.list_messages_by_label("l-1", 10).unwrap().is_empty());
+        assert!(store.get_message("m-1").unwrap().unwrap().labels.is_empty());
+    }
+
+    #[test]
+    fn delete_label_clears_its_associations() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "邮件", 1)])
+            .unwrap();
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "标签".to_string(),
+                color: String::new(),
+            })
+            .unwrap();
+        store.set_message_label("m-1", "l-1", true).unwrap();
+
+        store.delete_label("l-1").unwrap();
+        assert!(store.list_labels().unwrap().is_empty());
+        assert!(
+            store.get_message("m-1").unwrap().unwrap().labels.is_empty(),
+            "删标签必须连带清掉邮件上的关联"
+        );
+        // 邮件本身不受影响
+        assert!(store.get_message("m-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn deleting_messages_clears_their_label_links() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "邮件", 1)])
+            .unwrap();
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "标签".to_string(),
+                color: String::new(),
+            })
+            .unwrap();
+        store.set_message_label("m-1", "l-1", true).unwrap();
+
+        store.delete_message("m-1").unwrap();
+        // 关联表没有外键级联，删邮件时必须显式清理，否则标签下会残留指向空邮件的记录
+        assert!(store.list_messages_by_label("l-1", 10).unwrap().is_empty());
+        assert_eq!(store.list_labels().unwrap().len(), 1, "标签本身保留");
+    }
+
+    fn sample_scheduled(id: &str, scheduled_at: DateTime<Utc>) -> ScheduledMailRecord {
+        ScheduledMailRecord {
+            mail: ScheduledMail {
+                id: id.to_string(),
+                account_id: "acc-1".to_string(),
+                from: MailAddress {
+                    name: Some("我".to_string()),
+                    address: "test@example.com".to_string(),
+                },
+                to: vec![MailAddress {
+                    name: Some("张三".to_string()),
+                    address: "zhangsan@example.com".to_string(),
+                }],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "定时主题".to_string(),
+                body_text: "定时正文".to_string(),
+                body_html: Some("<p>定时正文</p>".to_string()),
+                attachments: Vec::new(),
+                scheduled_at,
+                created_at: Utc::now(),
+                status: "pending".to_string(),
+                last_error: String::new(),
+            },
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scheduled_mail_roundtrip_keeps_fields_and_attachment_body() {
+        let store = store();
+        seed_account(&store);
+        let at = Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap();
+        let mut record = sample_scheduled("s-1", at);
+        record.attachments = vec![ScheduledAttachment {
+            filename: "报价.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            size: 3,
+            data_base64: "YWJj".to_string(),
+        }];
+        store.insert_scheduled_mail(&record).unwrap();
+
+        let listed = store.list_scheduled_mails().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "s-1");
+        assert_eq!(listed[0].from.address, "test@example.com");
+        assert_eq!(listed[0].to[0].address, "zhangsan@example.com");
+        assert_eq!(listed[0].subject, "定时主题");
+        assert_eq!(listed[0].status, "pending");
+        // 列表只带附件元数据，不带正文
+        assert_eq!(listed[0].attachments.len(), 1);
+        assert_eq!(listed[0].attachments[0].size, 3);
+
+        // 调度线程要的是完整附件正文，必须能读回来
+        let due = store.due_scheduled_mails().unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].attachments[0].data_base64, "YWJj");
+    }
+
+    #[test]
+    fn due_scheduled_mails_only_returns_due_pending() {
+        let store = store();
+        seed_account(&store);
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        let future = Utc::now() + chrono::Duration::hours(1);
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-past", past))
+            .unwrap();
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-future", future))
+            .unwrap();
+
+        let due = store.due_scheduled_mails().unwrap();
+        assert_eq!(due.len(), 1, "只应返回已到期任务");
+        assert_eq!(due[0].mail.id, "s-past");
+
+        // 失败的记录不再参与调度，避免反复重试同一封失败邮件
+        store.mark_scheduled_failed("s-past", "SMTP 拒绝").unwrap();
+        assert!(store.due_scheduled_mails().unwrap().is_empty());
+        assert_eq!(store.list_scheduled_mails().unwrap().len(), 2, "失败记录仍保留");
+    }
+
+    #[test]
+    fn sending_status_is_reset_to_pending_on_startup() {
+        let store = store();
+        seed_account(&store);
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-1", past))
+            .unwrap();
+        store.mark_scheduled_sending("s-1").unwrap();
+        assert!(
+            store.due_scheduled_mails().unwrap().is_empty(),
+            "发送中的任务不能被再次取出，否则会重复发送"
+        );
+
+        assert_eq!(store.reset_sending_scheduled_mails().unwrap(), 1);
+        assert_eq!(store.due_scheduled_mails().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_scheduled_mail_removes_only_target() {
+        let store = store();
+        seed_account(&store);
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        for id in ["s-1", "s-2"] {
+            store
+                .insert_scheduled_mail(&sample_scheduled(id, past))
+                .unwrap();
+        }
+        store.delete_scheduled_mail("s-1").unwrap();
+        let remaining = store.list_scheduled_mails().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "s-2");
+    }
+
+    #[test]
+    fn cancel_scheduled_mail_refuses_sending_task() {
+        let store = store();
+        seed_account(&store);
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-1", past))
+            .unwrap();
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-2", past))
+            .unwrap();
+
+        store.cancel_scheduled_mail("s-1").unwrap();
+        assert_eq!(store.list_scheduled_mails().unwrap().len(), 1);
+
+        // 发送中的任务已交给调度线程，此时允许删除会让用户误以为已取消
+        store.mark_scheduled_sending("s-2").unwrap();
+        assert!(store.cancel_scheduled_mail("s-2").is_err());
+        assert_eq!(store.list_scheduled_mails().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_scheduled_id_is_rejected() {
+        let store = store();
+        seed_account(&store);
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        let record = sample_scheduled("s-dup", past);
+        store.insert_scheduled_mail(&record).unwrap();
+        assert!(
+            store.insert_scheduled_mail(&record).is_err(),
+            "同一 id 重复安排必须报错，不能静默覆盖"
+        );
+    }
+
+    #[test]
+    fn get_account_returns_decrypted_password() {
+        let store = store();
+        seed_account(&store);
+        let loaded = store.get_account("acc-1").unwrap().expect("账户应存在");
+        assert_eq!(loaded.password, "超级机密 authCode");
+        assert!(store.get_account("不存在").unwrap().is_none());
+    }
+
+    #[test]
+    fn retry_only_applies_to_failed_task_and_schedules_immediately() {
+        let store = store();
+        seed_account(&store);
+        let future = Utc::now() + chrono::Duration::hours(2);
+        store
+            .insert_scheduled_mail(&sample_scheduled("s-1", future))
+            .unwrap();
+        // 待发送任务不允许「重试」，否则会把定时时间提前到当前
+        assert!(store.retry_scheduled_mail("s-1", Utc::now()).is_err());
+
+        store.mark_scheduled_failed("s-1", "SMTP 拒绝").unwrap();
+        store.retry_scheduled_mail("s-1", Utc::now()).unwrap();
+        let listed = store.list_scheduled_mails().unwrap();
+        assert_eq!(listed[0].status, "pending");
+        assert_eq!(listed[0].last_error, "", "重试后必须清空旧错误");
+        assert!(
+            !store.due_scheduled_mails().unwrap().is_empty(),
+            "重试后应立即可被调度"
+        );
+    }
+
+    #[test]
     fn save_account_keeps_existing_folder_mapping() {
         let store = store();
         seed_account(&store);
@@ -2136,6 +3980,26 @@ mod tests {
             "重新保存账户不应清空文件夹映射"
         );
         assert_eq!(store.list_accounts().unwrap()[0].display_name, "改名后");
+    }
+
+    #[test]
+    fn account_aliases_roundtrip_through_db() {
+        let store = store();
+        let mut account = sample_account("acc-1");
+        account.aliases = vec!["alias1@example.com".to_string(), "alias2@example.com".to_string()];
+        store.save_account(&account).unwrap();
+
+        let loaded = store.list_accounts().unwrap();
+        assert_eq!(
+            loaded[0].aliases,
+            vec!["alias1@example.com".to_string(), "alias2@example.com".to_string()],
+            "发送别名必须原样存取，不能丢项或串项"
+        );
+
+        // 清空别名后重新保存，库里也应回到空列表而不是保留旧值
+        account.aliases.clear();
+        store.save_account(&account).unwrap();
+        assert!(store.list_accounts().unwrap()[0].aliases.is_empty());
     }
 
     #[test]
@@ -2161,16 +4025,35 @@ mod tests {
             .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "删我", 1)])
             .unwrap();
         store
-            .save_rule(&MailRule {
-                id: "r-1".to_string(),
-                account_id: "acc-1".to_string(),
-                field: RuleField::Subject,
-                operator: RuleOperator::Contains,
-                value: "x".to_string(),
-                action: RuleAction::Delete,
-                action_value: String::new(),
-                enabled: true,
+            .save_rule(&rule(
+                "r-1",
+                RuleField::Subject,
+                RuleOperator::Contains,
+                "x",
+                RuleAction::Delete,
+                true,
+            ))
+            .unwrap();
+        store
+            .insert_scheduled_mail(&sample_scheduled(
+                "s-1",
+                Utc.with_ymd_and_hms(2026, 3, 1, 9, 30, 0).unwrap(),
+            ))
+            .unwrap();
+        store
+            .save_label(&MailLabel {
+                id: "l-1".to_string(),
+                name: "工作".to_string(),
+                color: String::new(),
             })
+            .unwrap();
+        store.set_message_label("m-1", "l-1", true).unwrap();
+        let mut scoped_view = sample_virtual_folder("vf-acc");
+        scoped_view.account_id = Some("acc-1".to_string());
+        store.save_virtual_folder(&scoped_view).unwrap();
+        // 不限定账户的跨账户视图必须活下来
+        store
+            .save_virtual_folder(&sample_virtual_folder("vf-global"))
             .unwrap();
 
         store.delete_account("acc-1").unwrap();
@@ -2182,6 +4065,23 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(store.list_rules("acc-1").unwrap().is_empty());
+        assert!(store.list_scheduled_mails().unwrap().is_empty());
+        // 标签是全局数据不随账户删除，但该账户邮件上的关联必须一并清掉。
+        // 这里直接数关联表行数：邮件已删后按标签查邮件本就为空，只有直查才能验证没有孤儿关联。
+        assert_eq!(store.list_labels().unwrap().len(), 1);
+        let orphan_links: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_labels WHERE label_id = 'l-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_links, 0, "账户删除必须清掉该账户邮件上的标签关联");
+        // 限定被删账户的视图跟着删，跨账户视图保留
+        let remaining_views = store.list_virtual_folders().unwrap();
+        assert_eq!(remaining_views.len(), 1);
+        assert_eq!(remaining_views[0].id, "vf-global");
     }
 
     #[test]
@@ -2196,6 +4096,7 @@ mod tests {
                 "未完成",
                 "me@example.com",
                 "to@example.com",
+                None,
                 Some(&long_body),
                 None,
                 None,
@@ -2258,6 +4159,19 @@ mod tests {
         assert_eq!(
             store.list_accounts().unwrap()[0].account_type,
             AccountType::NetEase163
+        );
+    }
+
+    #[test]
+    fn exchange_account_type_roundtrips_through_db() {
+        let store = store();
+        seed_account(&store);
+        let mut account = store.list_accounts().unwrap()[0].clone();
+        account.account_type = AccountType::Exchange;
+        store.save_account(&account).unwrap();
+        assert_eq!(
+            store.list_accounts().unwrap()[0].account_type,
+            AccountType::Exchange
         );
     }
 

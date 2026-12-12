@@ -469,6 +469,8 @@ fn build_message_from_envelope(
         from,
         to,
         cc,
+        // 服务器投递时会剥掉 Bcc 头，同步下来的邮件不可能带密送地址
+        bcc: Vec::new(),
         date,
         flags: Vec::new(),
         is_read,
@@ -478,6 +480,8 @@ fn build_message_from_envelope(
         body_text: None,
         body_html: None,
         attachments: Vec::new(),
+        snoozed_until: None,
+        labels: Vec::new(),
     }
 }
 
@@ -630,6 +634,7 @@ mod tests {
             from: Vec::new(),
             to: Vec::new(),
             cc: Vec::new(),
+            bcc: Vec::new(),
             date: None,
             flags: Vec::new(),
             is_read,
@@ -639,6 +644,8 @@ mod tests {
             body_text: None,
             body_html: None,
             attachments: Vec::new(),
+            snoozed_until: None,
+            labels: Vec::new(),
         }
     }
 

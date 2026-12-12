@@ -59,7 +59,9 @@ pub fn connect(account: &MailAccount) -> Result<TlsSession, ImapError> {
     let mut session = match account.auth_type {
         AuthType::OAuth2 => {
             let refresh_token = account.refresh_token.as_deref().unwrap_or("");
-            let access_token = oauth::access_token_for(&account.id, refresh_token)
+            let provider = oauth::provider_for_account_type(account.account_type)
+                .ok_or_else(|| ImapError::AuthFailed("该账户类型不支持 OAuth2".into()))?;
+            let access_token = oauth::access_token_for(provider, &account.id, refresh_token)
                 .map_err(|e| ImapError::AuthFailed(e.to_string()))?;
             let authenticator = XOAuth2Authenticator {
                 user: account.username.clone(),

@@ -53,12 +53,17 @@ pub fn create_transport(account: &MailAccount) -> Result<SmtpTransport, SmtpErro
             .map_err(|e| SmtpError::BuildFailed(e.to_string()))?,
     };
 
-    // 微软消费级邮箱只接受 XOAUTH2：凭据是短期 access token，用户名仍然是邮箱地址。
+    // 微软与 Google 只接受 XOAUTH2：凭据是短期 access token，用户名是登录身份。
     let (credentials, mechanisms) = match account.auth_type {
         AuthType::OAuth2 => {
-            let access_token =
-                oauth::access_token_for(&account.id, account.refresh_token.as_deref().unwrap_or(""))
-                    .map_err(|e| SmtpError::BuildFailed(e.to_string()))?;
+            let provider = oauth::provider_for_account_type(account.account_type)
+                .ok_or_else(|| SmtpError::BuildFailed("该账户类型不支持 OAuth2".into()))?;
+            let access_token = oauth::access_token_for(
+                provider,
+                &account.id,
+                account.refresh_token.as_deref().unwrap_or(""),
+            )
+            .map_err(|e| SmtpError::BuildFailed(e.to_string()))?;
             (
                 Credentials::new(account.username.clone(), access_token),
                 vec![Mechanism::Xoauth2],
@@ -82,6 +87,7 @@ pub struct ComposeMail {
     pub from: MailAddress,
     pub to: Vec<MailAddress>,
     pub cc: Vec<MailAddress>,
+    pub bcc: Vec<MailAddress>,
     pub subject: String,
     pub body_text: String,
     pub body_html: Option<String>,
@@ -96,6 +102,7 @@ fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
     let from_addr = format_address(&compose.from);
     let to_addrs: Vec<String> = compose.to.iter().map(format_address).collect();
     let cc_addrs: Vec<String> = compose.cc.iter().map(format_address).collect();
+    let bcc_addrs: Vec<String> = compose.bcc.iter().map(format_address).collect();
 
     let mut builder = Message::builder()
         .from(
@@ -112,6 +119,11 @@ fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
     }
     for addr in &cc_addrs {
         builder = builder.cc(addr
+            .parse::<lettre::message::Mailbox>()
+            .map_err(|e| SmtpError::BuildFailed(e.to_string()))?);
+    }
+    for addr in &bcc_addrs {
+        builder = builder.bcc(addr
             .parse::<lettre::message::Mailbox>()
             .map_err(|e| SmtpError::BuildFailed(e.to_string()))?);
     }
@@ -265,6 +277,7 @@ mod tests {
             from: address(Some("张三"), "zhangsan@example.com"),
             to: vec![address(None, "a@example.com")],
             cc: vec![address(None, "c@example.com")],
+            bcc: vec![address(None, "b@example.com")],
             subject: "测试主题".to_string(),
             body_text: "正文内容".to_string(),
             body_html: Some("<p>正文内容</p>".to_string()),
@@ -279,6 +292,20 @@ mod tests {
         let text = String::from_utf8(raw).expect("报文应为 UTF-8");
         assert!(text.contains("To: a@example.com"), "报文应包含收件人");
         assert!(text.contains("Cc: c@example.com"), "报文应包含抄送");
+        // 密送地址只能出现在 SMTP 信封里：lettre 默认在设置信封后剥掉 Bcc 头，
+        // 报文字节里查 Bcc 一定是空的，必须查 envelope 才算验证到投递对象
+        assert!(
+            !text.contains("Bcc:"),
+            "报文头里不应残留 Bcc，否则收件人能互相看到密送对象"
+        );
+        assert!(
+            message
+                .envelope()
+                .to()
+                .iter()
+                .any(|a| a.to_string() == "b@example.com"),
+            "信封必须包含密送地址，否则服务器不会投递给密送人"
+        );
         assert!(text.contains("multipart/alternative"), "同时有 HTML 时应为多段报文");
     }
 
@@ -287,6 +314,7 @@ mod tests {
         let mut compose = compose();
         compose.to.clear();
         compose.cc.clear();
+        compose.bcc.clear();
         assert!(
             build_message(&compose).is_err(),
             "没有收件人时 lettre 应报错，不能静默构建"

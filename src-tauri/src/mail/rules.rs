@@ -4,7 +4,7 @@
 //! 绑在一起，只能靠真实账号手工验证。抽成纯函数后既能在单元测试里覆盖全部字段/运算符组合，
 //! 也让命令层只负责「查规则 -> 匹配 -> 落库」。
 
-use crate::mail::model::{MailMessage, MailRule, RuleField, RuleOperator};
+use crate::mail::model::{MailMessage, MailRule, RuleCondition, RuleField, RuleOperator};
 
 /// 单个文本字段是否命中运算符。
 ///
@@ -21,24 +21,34 @@ pub fn text_matches(text: &str, operator: RuleOperator, value: &str) -> bool {
     }
 }
 
-/// 规则是否命中这封邮件。
+/// 单条条件是否命中这封邮件。
 ///
 /// `From` / `To` 会检查所有地址，旧实现只取第一个地址，抄送多人的邮件会漏判。
-pub fn rule_matches(rule: &MailRule, message: &MailMessage) -> bool {
-    if !rule.enabled {
-        return false;
-    }
-    match rule.field {
-        RuleField::Subject => text_matches(&message.subject, rule.operator, &rule.value),
+pub fn condition_matches(condition: &RuleCondition, message: &MailMessage) -> bool {
+    match condition.field {
+        RuleField::Subject => text_matches(&message.subject, condition.operator, &condition.value),
         RuleField::From => message
             .from
             .iter()
-            .any(|addr| text_matches(&addr.address, rule.operator, &rule.value)),
+            .any(|addr| text_matches(&addr.address, condition.operator, &condition.value)),
         RuleField::To => message
             .to
             .iter()
-            .any(|addr| text_matches(&addr.address, rule.operator, &rule.value)),
+            .any(|addr| text_matches(&addr.address, condition.operator, &condition.value)),
     }
+}
+
+/// 规则是否命中这封邮件。
+///
+/// 多条件是「且」关系：任意一条不命中即整条规则不命中。没有条件的规则不命中任何邮件，
+/// 否则一条空规则会把全部新邮件都按规则处理掉（移动/删除）。
+pub fn rule_matches(rule: &MailRule, message: &MailMessage) -> bool {
+    if !rule.enabled || rule.conditions.is_empty() {
+        return false;
+    }
+    rule.conditions
+        .iter()
+        .all(|condition| condition_matches(condition, message))
 }
 
 /// 返回第一条命中的规则（按规则顺序，命中即停止，与旧行为一致）。
@@ -69,6 +79,7 @@ mod tests {
             from: vec![address(from)],
             to: to.iter().map(|a| address(a)).collect(),
             cc: Vec::new(),
+            bcc: Vec::new(),
             date: Some(Utc::now()),
             flags: Vec::new(),
             is_read: false,
@@ -78,6 +89,16 @@ mod tests {
             body_text: None,
             body_html: None,
             attachments: Vec::new(),
+            snoozed_until: None,
+            labels: Vec::new(),
+        }
+    }
+
+    fn condition(field: RuleField, operator: RuleOperator, value: &str) -> RuleCondition {
+        RuleCondition {
+            field,
+            operator,
+            value: value.to_string(),
         }
     }
 
@@ -85,9 +106,7 @@ mod tests {
         MailRule {
             id: "rule-1".to_string(),
             account_id: "acc-1".to_string(),
-            field,
-            operator,
-            value: value.to_string(),
+            conditions: vec![condition(field, operator, value)],
             action,
             action_value: String::new(),
             enabled: true,
@@ -269,5 +288,53 @@ mod tests {
             RuleAction::MarkRead,
         )];
         assert!(first_match(&rules, &msg).is_none());
+    }
+
+    #[test]
+    fn multiple_conditions_are_combined_with_and() {
+        let msg = message("账单 2024", "billing@example.com", &[]);
+        let mut r = rule(
+            RuleField::Subject,
+            RuleOperator::Contains,
+            "账单",
+            RuleAction::MoveTo,
+        );
+        r.conditions.push(condition(
+            RuleField::From,
+            RuleOperator::Equals,
+            "billing@example.com",
+        ));
+        assert!(rule_matches(&r, &msg), "两条条件都命中时应命中");
+
+        // 只改其中一条条件让它不命中，整条规则就不应命中（且关系）
+        r.conditions[1].value = "other@example.com".to_string();
+        assert!(!rule_matches(&r, &msg));
+    }
+
+    #[test]
+    fn rule_without_conditions_never_matches() {
+        let mut r = rule(
+            RuleField::Subject,
+            RuleOperator::Contains,
+            "x",
+            RuleAction::Delete,
+        );
+        r.conditions.clear();
+        assert!(!rule_matches(&r, &message("x", "a@b.c", &[])));
+    }
+
+    #[test]
+    fn add_label_action_matches_like_other_actions() {
+        let msg = message("周报", "boss@example.com", &[]);
+        let mut r = rule(
+            RuleField::Subject,
+            RuleOperator::Contains,
+            "周报",
+            RuleAction::AddLabel,
+        );
+        r.action_value = "label-1".to_string();
+        assert!(rule_matches(&r, &msg));
+        assert_eq!(RuleAction::AddLabel.key(), "add-label");
+        assert_eq!(RuleAction::from_key("add-label"), Some(RuleAction::AddLabel));
     }
 }

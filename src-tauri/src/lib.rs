@@ -141,6 +141,8 @@ pub fn run() {
             #[cfg(windows)]
             register_app_user_model_id();
             setup_tray(app)?;
+            // 定时发送是纯本地调度：应用运行期间由后台线程每 30 秒检查一次到期任务
+            commands::start_scheduled_mail_worker(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -164,12 +166,14 @@ pub fn run() {
             commands::add_163_account,
             commands::add_126_account,
             commands::add_gmail_account,
+            commands::add_gmail_oauth_account,
             commands::add_outlook_account,
             commands::add_microsoft_account,
-            commands::get_microsoft_client_id,
-            commands::set_microsoft_client_id,
-            commands::microsoft_device_code_start,
-            commands::microsoft_device_code_poll,
+            commands::add_exchange_account,
+            commands::get_oauth_client_id,
+            commands::set_oauth_client_id,
+            commands::oauth_device_code_start,
+            commands::oauth_device_code_poll,
             commands::add_custom_account,
             commands::save_account_to_db,
             commands::list_accounts_from_db,
@@ -188,6 +192,7 @@ pub fn run() {
             commands::toggle_message_read,
             commands::mark_folder_read,
             commands::toggle_message_flagged,
+            commands::snooze_message,
             commands::delete_message,
             commands::search_messages,
             commands::search_all_messages,
@@ -212,9 +217,28 @@ pub fn run() {
             commands::save_rule,
             commands::list_rules,
             commands::delete_rule,
+            commands::list_templates,
+            commands::save_template,
+            commands::delete_template,
+            commands::list_labels,
+            commands::save_label,
+            commands::delete_label,
+            commands::set_message_label,
+            commands::list_messages_by_label,
+            commands::list_virtual_folders,
+            commands::save_virtual_folder,
+            commands::delete_virtual_folder,
+            commands::list_messages_by_virtual_folder,
+            commands::list_remote_image_senders,
+            commands::set_remote_image_sender,
+            commands::clear_remote_image_sender,
             commands::save_folder_mapping,
             commands::get_folder_mapping,
             commands::show_new_mail_notification,
+            commands::schedule_mail,
+            commands::list_scheduled_mails,
+            commands::cancel_scheduled_mail,
+            commands::retry_scheduled_mail,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

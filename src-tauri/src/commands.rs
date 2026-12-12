@@ -12,6 +12,8 @@ use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
 use crate::mail::account;
 use crate::mail::folder;
 use crate::mail::imap;
@@ -19,8 +21,10 @@ use crate::mail::imap::client;
 use crate::mail::imap::pool::LruPool;
 use crate::mail::imap::sync;
 use crate::mail::model::{
-    self, Contact, FolderMapping, MailAccount, MailAddress, MailFolder, MailMessage, MailRule,
-    ProviderPreset, RuleAction, SpecialUse,
+    self, AccountType, Attachment, AuthType, Contact, FolderMapping, MailAccount, MailAddress,
+    MailFolder, MailLabel, MailMessage, MailRule, MailTemplate, ProviderPreset,
+    RemoteImagePolicy, RemoteImageSender, RuleAction, ScheduledAttachment, ScheduledMail,
+    ScheduledMailRecord, SpecialUse, VirtualFolder,
 };
 use crate::mail::oauth;
 use crate::mail::rules;
@@ -243,6 +247,13 @@ fn apply_rules_for_new_messages(
                 affected_folders.insert(rule.action_value.clone());
             }
             RuleAction::MoveTo => {}
+            RuleAction::AddLabel if !rule.action_value.is_empty() => {
+                // 标签不存在时 store 会静默跳过，不把一条规则配置错误放大成同步失败
+                with_store(state, |store| {
+                    store.set_message_label(&message.id, &rule.action_value, true)
+                })?;
+            }
+            RuleAction::AddLabel => {}
         }
     }
 
@@ -298,14 +309,42 @@ pub fn init_store(state: State<'_, AppState>, app: tauri::AppHandle) -> CommandR
         .to_str()
         .ok_or_else(|| CommandError::message("数据库路径无效"))?;
     let store = MailStore::new(path)?;
-    // Microsoft 应用的 client_id 存在数据库里，进程内只保留一份供 OAuth 模块读取。
-    let client_id = store.get_meta_string(oauth::CLIENT_ID_META_KEY)?;
-    oauth::set_client_id(client_id);
+    // 各服务商的 client_id 存在数据库里，进程内按 provider 各保留一份，互不覆盖。
+    for provider in oauth::ALL_PROVIDERS {
+        let id = store.get_meta_string(provider.client_id_meta_key())?;
+        oauth::set_client_id(provider, id);
+    }
     let mut guard = state
         .store
         .lock()
         .map_err(|e| CommandError::StoreLock(e.to_string()))?;
     *guard = Some(store);
+    drop(guard);
+
+    // 服务商刷新 access token 时可能轮换 refresh token，oauth 模块不碰数据库，
+    // 这里注入回写钩子：新 token 立刻加密落库，IMAP / SMTP 两条链路自动生效。
+    let app_for_rotation = app.clone();
+    oauth::set_rotation_hook(Some(Arc::new(move |account_id: &str, token: &str| {
+        let state_for_rotation = app_for_rotation.state::<AppState>();
+        if let Err(error) =
+            with_store(&state_for_rotation, |store| {
+                store.set_account_refresh_token(account_id, token)
+            })
+        {
+            log::warn!("回写 OAuth2 refresh token 失败: {}", error);
+        }
+    })));
+
+    // 只写不读等于没修：命令层收到的账户对象是前端快照，轮换后的新值不在里面。
+    // 刷新前统一向库要最新值，落库这一步才真正生效。
+    let app_for_lookup = app.clone();
+    oauth::set_refresh_token_lookup(Some(Arc::new(move |account_id: &str| {
+        let state_for_lookup = app_for_lookup.state::<AppState>();
+        with_store(&state_for_lookup, |store| store.get_account(account_id))
+            .ok()
+            .flatten()
+            .and_then(|account| account.refresh_token)
+    })));
     Ok(())
 }
 
@@ -370,31 +409,44 @@ pub fn add_outlook_account(
     ))
 }
 
-/// 读取已保存的 Microsoft 应用 client_id，供设置页回显。
+/// 把前端传来的 provider 字符串解析成枚举，未知取值直接报错，不做静默兜底。
+fn parse_oauth_provider(provider: &str) -> CommandResult<oauth::OAuthProvider> {
+    oauth::OAuthProvider::from_key(provider)
+        .ok_or_else(|| CommandError::message(format!("未知的授权服务商: {}", provider)))
+}
+
+/// 读取某个服务商已保存的 client_id，供设置页与授权页回显。
 #[tauri::command]
-pub fn get_microsoft_client_id(state: State<'_, AppState>) -> CommandResult<Option<String>> {
+pub fn get_oauth_client_id(
+    state: State<'_, AppState>,
+    provider: String,
+) -> CommandResult<Option<String>> {
+    let provider = parse_oauth_provider(&provider)?;
     with_store(&state, |store| {
-        store.get_meta_string(oauth::CLIENT_ID_META_KEY)
+        store.get_meta_string(provider.client_id_meta_key())
     })
 }
 
 /// 保存 client_id：先落库再同步进程内缓存，OAuth 模块下一次调用立即生效。
 #[tauri::command]
-pub fn set_microsoft_client_id(
+pub fn set_oauth_client_id(
     state: State<'_, AppState>,
+    provider: String,
     client_id: String,
 ) -> CommandResult<()> {
+    let provider = parse_oauth_provider(&provider)?;
     with_store(&state, |store| {
-        store.set_meta_string(oauth::CLIENT_ID_META_KEY, &client_id)
+        store.set_meta_string(provider.client_id_meta_key(), &client_id)
     })?;
-    oauth::set_client_id(Some(client_id));
+    oauth::set_client_id(provider, Some(client_id));
     Ok(())
 }
 
 /// 设备码授权第一步：拿到 user_code 与验证地址，由前端展示给用户。
 #[tauri::command]
-pub async fn microsoft_device_code_start() -> CommandResult<oauth::DeviceCodeInfo> {
-    tauri::async_runtime::spawn_blocking(oauth::start_device_code)
+pub async fn oauth_device_code_start(provider: String) -> CommandResult<oauth::DeviceCodeInfo> {
+    let provider = parse_oauth_provider(&provider)?;
+    tauri::async_runtime::spawn_blocking(move || oauth::start_device_code(provider))
         .await
         .map_err(|e| CommandError::message(format!("任务执行失败: {}", e)))?
         .map_err(|e| CommandError::message(e.to_string()))
@@ -402,24 +454,72 @@ pub async fn microsoft_device_code_start() -> CommandResult<oauth::DeviceCodeInf
 
 /// 设备码轮询：前端按 interval 反复调用，待授权与降速都按正常返回处理。
 #[tauri::command]
-pub async fn microsoft_device_code_poll(
+pub async fn oauth_device_code_poll(
+    provider: String,
     device_code: String,
 ) -> CommandResult<oauth::DeviceCodePoll> {
-    tauri::async_runtime::spawn_blocking(move || oauth::poll_device_code(&device_code))
+    let provider = parse_oauth_provider(&provider)?;
+    tauri::async_runtime::spawn_blocking(move || oauth::poll_device_code(provider, &device_code))
         .await
         .map_err(|e| CommandError::message(format!("任务执行失败: {}", e)))?
         .map_err(|e| CommandError::message(e.to_string()))
 }
 
 /// 用授权结果构造账户对象（不落库，前端确认后再走保存流程）。
+///
+/// `username` 是登录身份，留空即用 `email`。访问共享邮箱时传主账户登录名，
+/// `email` 传共享地址，此时发件 From 用共享地址、认证仍用主账户。
 #[tauri::command]
 pub fn add_microsoft_account(
     email: String,
     refresh_token: String,
     display_name: String,
+    username: Option<String>,
 ) -> CommandResult<MailAccount> {
     Ok(account::create_microsoft_account(
+        AccountType::Outlook,
         &email,
+        username.as_deref().unwrap_or(""),
+        &refresh_token,
+        &display_name,
+    ))
+}
+
+/// 用授权结果构造 Exchange / Microsoft 365 账户对象（不落库）。
+///
+/// 与 add_microsoft_account 只差账户类型：Exchange Online 与 Outlook 消费级账户
+/// 共用 outlook.office365.com / smtp.office365.com 与同一套 OAuth2 流程，
+/// 单独成命令是为了把类型如实记进库，前端账户列表据此区分企业邮箱。
+#[tauri::command]
+pub fn add_exchange_account(
+    email: String,
+    refresh_token: String,
+    display_name: String,
+    username: Option<String>,
+) -> CommandResult<MailAccount> {
+    Ok(account::create_microsoft_account(
+        AccountType::Exchange,
+        &email,
+        username.as_deref().unwrap_or(""),
+        &refresh_token,
+        &display_name,
+    ))
+}
+
+/// 用 Google 授权结果构造 Gmail 账户对象（不落库）。
+///
+/// 语义与 add_microsoft_account 一致：`email` 是对外地址，`username` 是登录身份，
+/// 留空即用 `email`。
+#[tauri::command]
+pub fn add_gmail_oauth_account(
+    email: String,
+    refresh_token: String,
+    display_name: String,
+    username: Option<String>,
+) -> CommandResult<MailAccount> {
+    Ok(account::create_gmail_oauth_account(
+        &email,
+        username.as_deref().unwrap_or(""),
         &refresh_token,
         &display_name,
     ))
@@ -435,6 +535,7 @@ pub fn add_custom_account(
     smtp_host: String,
     smtp_port: u16,
     use_ssl: bool,
+    username: Option<String>,
 ) -> CommandResult<MailAccount> {
     Ok(account::create_custom_account(
         &email,
@@ -445,6 +546,7 @@ pub fn add_custom_account(
         &smtp_host,
         smtp_port,
         use_ssl,
+        username.as_deref().unwrap_or(""),
     ))
 }
 
@@ -468,7 +570,19 @@ pub fn delete_account_from_db(state: State<'_, AppState>, account_id: String) ->
 pub fn update_account_in_db(state: State<'_, AppState>, account: MailAccount) -> CommandResult<()> {
     // 服务器或密码可能已变，旧 IDLE 连接必须重建
     stop_idle_watch_inner(&state, &account.id);
-    with_store(&state, |store| store.update_account(&account))
+    let mut account = account;
+    with_store(&state, |store| {
+        // refresh token 只能由授权流程与轮换回写产生，前端持有的是旧快照；
+        // 以库内值为准，避免「编辑账户」把轮换后的新值覆盖回旧值。
+        if account.auth_type == AuthType::OAuth2 {
+            if let Some(stored) = store.get_account(&account.id)? {
+                if stored.refresh_token.is_some() {
+                    account.refresh_token = stored.refresh_token;
+                }
+            }
+        }
+        store.update_account(&account)
+    })
 }
 
 #[tauri::command]
@@ -860,6 +974,7 @@ pub async fn send_mail(
     from: MailAddress,
     to: Vec<MailAddress>,
     cc: Vec<MailAddress>,
+    bcc: Vec<MailAddress>,
     subject: String,
     body_text: String,
     body_html: Option<String>,
@@ -880,6 +995,7 @@ pub async fn send_mail(
             from,
             to,
             cc,
+            bcc,
             subject,
             body_text,
             body_html,
@@ -928,6 +1044,227 @@ fn archive_to_sent(state: &AppState, account: &MailAccount, raw: &[u8]) {
         // APPEND 报错时不归还连接，避免把状态可疑的会话放回池子
         Err(e) => log::warn!("归档到已发送失败: {}", e),
     }
+}
+
+/// 定时发送的轮询间隔（秒）。
+///
+/// 用固定轮询而不是「按最近任务精确 sleep」：任务可随时新增或取消，
+/// 定时器必须能感知数据变化；30 秒的误差对定时发送场景可接受。
+const SCHEDULED_POLL_SECS: u64 = 30;
+
+/// 写信窗口的附件转成可落库的 base64 附件。
+fn encode_scheduled_attachments(attachments: Vec<ComposeAttachment>) -> Vec<ScheduledAttachment> {
+    attachments
+        .into_iter()
+        .map(|a| ScheduledAttachment {
+            filename: a.filename,
+            content_type: a.content_type,
+            // 先取长度再移动 data，避免 base64 长度反推字节数（padding 会算错）
+            size: a.data.len() as u64,
+            data_base64: BASE64.encode(&a.data),
+        })
+        .collect()
+}
+
+/// 列表展示只需要附件元数据，正文不必回传给前端。
+fn attachment_metadata(attachments: &[ScheduledAttachment]) -> Vec<Attachment> {
+    attachments.iter().map(ScheduledAttachment::metadata).collect()
+}
+
+#[tauri::command]
+pub async fn schedule_mail(
+    app_handle: tauri::AppHandle,
+    account_id: String,
+    from: MailAddress,
+    to: Vec<MailAddress>,
+    cc: Vec<MailAddress>,
+    bcc: Vec<MailAddress>,
+    subject: String,
+    body_text: String,
+    body_html: Option<String>,
+    attachments: Vec<ComposeAttachment>,
+    scheduled_at: chrono::DateTime<chrono::Utc>,
+) -> CommandResult<ScheduledMail> {
+    let now = chrono::Utc::now();
+    if scheduled_at <= now {
+        return Err(CommandError::message("定时发送时间必须晚于当前时间"));
+    }
+    // 账户可能在到点前被删除；提前校验让用户在写信窗口立刻看到错误，而不是等到发送时
+    with_store(&app_handle.state::<AppState>(), |store| {
+        store.get_account(&account_id)
+    })?
+    .ok_or_else(|| CommandError::message("账户不存在，无法定时发送"))?;
+
+    let attachments = encode_scheduled_attachments(attachments);
+    let record = ScheduledMailRecord {
+        mail: ScheduledMail {
+            id: uuid::Uuid::new_v4().to_string(),
+            account_id,
+            from,
+            to,
+            cc,
+            bcc,
+            subject,
+            body_text,
+            body_html,
+            attachments: attachment_metadata(&attachments),
+            scheduled_at,
+            created_at: now,
+            status: "pending".to_string(),
+            last_error: String::new(),
+        },
+        attachments,
+    };
+
+    let app_handle_clone = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_store(&app_handle_clone.state::<AppState>(), |store| {
+            store.insert_scheduled_mail(&record)
+        })?;
+        Ok::<ScheduledMail, CommandError>(record.mail)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+#[tauri::command]
+pub fn list_scheduled_mails(app_handle: tauri::AppHandle) -> CommandResult<Vec<ScheduledMail>> {
+    with_store(&app_handle.state::<AppState>(), |store| {
+        store.list_scheduled_mails()
+    })
+}
+
+/// 取消定时发送：只删本地记录，服务器上没有留下任何痕迹（邮件还没发出去）。
+#[tauri::command]
+pub fn cancel_scheduled_mail(app_handle: tauri::AppHandle, id: String) -> CommandResult<()> {
+    with_store(&app_handle.state::<AppState>(), |store| {
+        store.cancel_scheduled_mail(&id)
+    })
+}
+
+/// 失败任务重试：改回待发送并把时间设为当前，下一次轮询就会发送。
+#[tauri::command]
+pub fn retry_scheduled_mail(app_handle: tauri::AppHandle, id: String) -> CommandResult<()> {
+    with_store(&app_handle.state::<AppState>(), |store| {
+        store.retry_scheduled_mail(&id, chrono::Utc::now())
+    })
+}
+
+/// 启动后台调度线程。应用运行期间每 [`SCHEDULED_POLL_SECS`] 秒检查一次到期任务。
+///
+/// 定时是纯本地能力：应用没运行时不发送，界面上已说明这一点。
+pub fn start_scheduled_mail_worker(app_handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        // 数据库由前端启动后调用 `init_store` 才就绪，因此首次重置放在第一轮轮询里做，
+        // 失败（库还没打开）就留到下一轮再试，而不是启动瞬间直接放弃。
+        let mut reset_done = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(SCHEDULED_POLL_SECS));
+            if !reset_done {
+                match with_store(&app_handle.state::<AppState>(), |store| {
+                    store.reset_sending_scheduled_mails()
+                }) {
+                    Ok(_) => reset_done = true,
+                    Err(e) => log::debug!("暂未重置定时发送任务状态: {}", e),
+                }
+            }
+            let due = match with_store(&app_handle.state::<AppState>(), |store| {
+                store.due_scheduled_mails()
+            }) {
+                Ok(due) => due,
+                Err(e) => {
+                    log::warn!("读取定时发送任务失败: {}", e);
+                    continue;
+                }
+            };
+            for record in due {
+                dispatch_scheduled_mail(&app_handle, record);
+            }
+        }
+    });
+}
+
+/// 发送一条到期任务：状态机 `pending` → `sending` → 成功删除 / 失败 `failed`。
+///
+/// 先标记 `sending` 再发送，避免下一轮轮询把同一封邮件重复取出。
+fn dispatch_scheduled_mail(app_handle: &tauri::AppHandle, record: ScheduledMailRecord) {
+    let state = app_handle.state::<AppState>();
+    let id = record.mail.id.clone();
+    if let Err(e) = with_store(&state, |store| store.mark_scheduled_sending(&id)) {
+        log::warn!("标记定时发送任务 {} 失败: {}", id, e);
+        return;
+    }
+
+    let account = match with_store(&state, |store| store.get_account(&record.mail.account_id)) {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            mark_scheduled_failed(app_handle, &id, "账户已被删除，定时发送取消");
+            return;
+        }
+        Err(e) => {
+            mark_scheduled_failed(app_handle, &id, &format!("读取账户失败: {}", e));
+            return;
+        }
+    };
+
+    let mut attachments = Vec::with_capacity(record.attachments.len());
+    for attachment in &record.attachments {
+        match BASE64.decode(&attachment.data_base64) {
+            Ok(data) => attachments.push(smtp::FileAttachment {
+                filename: attachment.filename.clone(),
+                content_type: attachment.content_type.clone(),
+                data,
+            }),
+            Err(e) => {
+                mark_scheduled_failed(
+                    app_handle,
+                    &id,
+                    &format!("附件 {} 解码失败: {}", attachment.filename, e),
+                );
+                return;
+            }
+        }
+    }
+
+    let compose = smtp::ComposeMail {
+        from: record.mail.from.clone(),
+        to: record.mail.to.clone(),
+        cc: record.mail.cc.clone(),
+        bcc: record.mail.bcc.clone(),
+        subject: record.mail.subject.clone(),
+        body_text: record.mail.body_text.clone(),
+        body_html: record.mail.body_html.clone(),
+        attachments,
+    };
+
+    let raw = match smtp::send_mail(&account, &compose) {
+        Ok(raw) => raw,
+        Err(e) => {
+            mark_scheduled_failed(app_handle, &id, &format!("发送失败: {}", e));
+            return;
+        }
+    };
+
+    // 发送成功：归档是尽力而为，失败不影响删除记录（否则会被反复重发）
+    archive_to_sent(&state, &account, &raw);
+    match with_store(&state, |store| store.delete_scheduled_mail(&id)) {
+        Ok(()) => {
+            log::info!("定时邮件 {} 已发送", id);
+            let _ = app_handle.emit("scheduled-mail-updated", record.mail.id.clone());
+        }
+        Err(e) => log::warn!("邮件已发送但删除定时任务 {} 失败: {}", id, e),
+    }
+}
+
+fn mark_scheduled_failed(app_handle: &tauri::AppHandle, id: &str, reason: &str) {
+    log::warn!("定时发送任务 {} 失败: {}", id, reason);
+    if let Err(e) = with_store(&app_handle.state::<AppState>(), |store| {
+        store.mark_scheduled_failed(id, reason)
+    }) {
+        log::warn!("写入定时发送失败原因 {} 失败: {}", id, e);
+    }
+    // 失败后状态变为 failed，通知前端刷新，否则面板里会一直显示「等待发送」
+    let _ = app_handle.emit("scheduled-mail-updated", id.to_string());
 }
 
 #[tauri::command]
@@ -1002,6 +1339,29 @@ pub async fn mark_folder_read(
     })?;
 
     Ok(marked)
+}
+
+#[tauri::command]
+pub fn snooze_message(
+    state: State<'_, AppState>,
+    message_id: String,
+    until: Option<String>,
+) -> CommandResult<()> {
+    // 纯本地视图状态，不需要 IMAP 往返：服务器没有 snooze 概念，
+    // 只在本机把邮件从列表隐藏到指定时间，到点前端自动恢复。
+    let normalized = match until {
+        Some(raw) if !raw.is_empty() => {
+            let parsed = chrono::DateTime::parse_from_rfc3339(&raw)
+                .map_err(|_| CommandError::message("稍后提醒时间格式无效"))?
+                .with_timezone(&chrono::Utc);
+            Some(parsed.to_rfc3339())
+        }
+        _ => None,
+    };
+    with_store(&state, |store| {
+        store.set_message_snoozed(&message_id, normalized.as_deref())
+    })?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1292,6 +1652,7 @@ pub fn save_draft(
     subject: String,
     sender: String,
     recipients: String,
+    bcc: Option<String>,
     body_text: Option<String>,
     body_html: Option<String>,
     draft_id: Option<String>,
@@ -1306,6 +1667,7 @@ pub fn save_draft(
             &subject,
             &sender,
             &recipients,
+            bcc.as_deref(),
             body_text.as_deref(),
             body_html.as_deref(),
             draft_id.as_deref(),
@@ -1410,7 +1772,15 @@ pub fn start_idle_watch(
         .name(format!("imap-idle-{}", account_id))
         .spawn(move || {
             let connect_and_select = || -> Option<client::TlsSession> {
-                match client::connect(&thread_account) {
+                // 长驻线程持有的是启动时的账户快照，OAuth2 refresh token 可能已被
+                // 轮换落库；重连前重新取一次，避免拿过期凭据认证被拒。
+                let account = with_store(&thread_app.state::<AppState>(), |store| {
+                    store.get_account(&thread_account.id)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| thread_account.clone());
+                match client::connect(&account) {
                     Ok(mut session) => match session.select(&thread_folder) {
                         Ok(_) => Some(session),
                         Err(error) => {
@@ -1419,7 +1789,7 @@ pub fn start_idle_watch(
                         }
                     },
                     Err(error) => {
-                        log::debug!("IDLE 连接 {} 失败: {}", thread_account.id, error);
+                        log::debug!("IDLE 连接 {} 失败: {}", account.id, error);
                         None
                     }
                 }
@@ -1648,6 +2018,117 @@ pub fn list_rules(state: State<'_, AppState>, account_id: String) -> CommandResu
 #[tauri::command]
 pub fn delete_rule(state: State<'_, AppState>, rule_id: String) -> CommandResult<()> {
     with_store(&state, |store| store.delete_rule(&rule_id))
+}
+
+#[tauri::command]
+pub fn list_templates(state: State<'_, AppState>) -> CommandResult<Vec<MailTemplate>> {
+    with_store(&state, |store| store.list_templates())
+}
+
+#[tauri::command]
+pub fn save_template(state: State<'_, AppState>, template: MailTemplate) -> CommandResult<()> {
+    with_store(&state, |store| store.save_template(&template))
+}
+
+#[tauri::command]
+pub fn delete_template(state: State<'_, AppState>, template_id: String) -> CommandResult<()> {
+    with_store(&state, |store| store.delete_template(&template_id))
+}
+
+#[tauri::command]
+pub fn list_labels(state: State<'_, AppState>) -> CommandResult<Vec<MailLabel>> {
+    with_store(&state, |store| store.list_labels())
+}
+
+#[tauri::command]
+pub fn save_label(state: State<'_, AppState>, label: MailLabel) -> CommandResult<()> {
+    with_store(&state, |store| store.save_label(&label))
+}
+
+#[tauri::command]
+pub fn delete_label(state: State<'_, AppState>, label_id: String) -> CommandResult<()> {
+    with_store(&state, |store| store.delete_label(&label_id))
+}
+
+#[tauri::command]
+pub fn set_message_label(
+    state: State<'_, AppState>,
+    message_id: String,
+    label_id: String,
+    assigned: bool,
+) -> CommandResult<()> {
+    with_store(&state, |store| {
+        store.set_message_label(&message_id, &label_id, assigned)
+    })
+}
+
+#[tauri::command]
+pub fn list_messages_by_label(
+    state: State<'_, AppState>,
+    label_id: String,
+    limit: Option<u32>,
+) -> CommandResult<Vec<MailMessage>> {
+    with_store(&state, |store| {
+        store.list_messages_by_label(&label_id, limit.unwrap_or(200))
+    })
+}
+
+#[tauri::command]
+pub fn list_virtual_folders(state: State<'_, AppState>) -> CommandResult<Vec<VirtualFolder>> {
+    with_store(&state, |store| store.list_virtual_folders())
+}
+
+#[tauri::command]
+pub fn save_virtual_folder(
+    state: State<'_, AppState>,
+    folder: VirtualFolder,
+) -> CommandResult<()> {
+    with_store(&state, |store| store.save_virtual_folder(&folder))
+}
+
+#[tauri::command]
+pub fn delete_virtual_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> CommandResult<()> {
+    with_store(&state, |store| store.delete_virtual_folder(&folder_id))
+}
+
+#[tauri::command]
+pub fn list_remote_image_senders(
+    state: State<'_, AppState>,
+) -> CommandResult<Vec<RemoteImageSender>> {
+    with_store(&state, |store| store.list_remote_image_senders())
+}
+
+#[tauri::command]
+pub fn set_remote_image_sender(
+    state: State<'_, AppState>,
+    address: String,
+    policy: RemoteImagePolicy,
+) -> CommandResult<()> {
+    with_store(&state, |store| {
+        store.set_remote_image_sender(&address, policy)
+    })
+}
+
+#[tauri::command]
+pub fn clear_remote_image_sender(
+    state: State<'_, AppState>,
+    address: String,
+) -> CommandResult<()> {
+    with_store(&state, |store| store.clear_remote_image_sender(&address))
+}
+
+#[tauri::command]
+pub fn list_messages_by_virtual_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+    limit: Option<u32>,
+) -> CommandResult<Vec<MailMessage>> {
+    with_store(&state, |store| {
+        store.list_messages_by_virtual_folder(&folder_id, limit.unwrap_or(200))
+    })
 }
 
 #[tauri::command]
