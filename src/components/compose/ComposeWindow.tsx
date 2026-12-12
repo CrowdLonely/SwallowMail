@@ -1,9 +1,19 @@
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { LuX, LuPaperclip, LuMinus, LuMaximize2, LuMinimize2 } from "react-icons/lu";
+import { LuX, LuPaperclip, LuMinus, LuMaximize2, LuMinimize2, LuTrash2, LuClock } from "react-icons/lu";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useMailStore, MailAddress, ComposeAttachment, Contact } from "../../stores/mailStore";
+import {
+  useMailStore,
+  MailAccount,
+  MailAddress,
+  ComposeAttachment,
+  Contact,
+  MailTemplate,
+  ScheduledMail,
+  formatScheduledTime,
+} from "../../stores/mailStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 
 /** 写信窗口默认尺寸（CSS 像素）。居中定位与拖动边界都按它计算，需与 CSS 基础宽高保持一致。 */
@@ -79,9 +89,221 @@ export function appendContact(text: string, contact: Contact): string {
   return trimmed.length > 0 ? `${trimmed}, ${label}` : label;
 }
 
+/** 纯文本转 HTML：先转义再换行变 <br>，用于把纯文本模板放进富文本编辑器。 */
+export function plainTextToHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\r\n|\r|\n/g, "<br>");
+}
+
+/**
+ * 富文本转纯文本：用 DOM 解析而不是正则剥标签，
+ * 块级元素结尾补换行，保证段落之间不会挤成一行。
+ */
+export function htmlToPlainText(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const body = doc.body;
+  body.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+  body.querySelectorAll("p, div").forEach((block) => block.append("\n"));
+  return (body.textContent ?? "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * 解析本次发件的 From 地址。
+ *
+ * 只有用户选中的地址确实属于当前账户的别名列表才采用，否则回落账户主地址。
+ * 用「按当前账户重算」而不是「切换账户时清状态」：账户下拉切换后旧选择自动失效，
+ * 不会出现把 A 账户的别名带进 B 账户报文的串账问题。
+ */
+export function resolveFromAddress(
+  account: Pick<MailAccount, "email_address" | "aliases"> | undefined,
+  selected: string | null
+): string {
+  if (!account) return "";
+  if (selected && (account.aliases ?? []).includes(selected)) return selected;
+  return account.email_address;
+}
+
+/**
+ * `datetime-local` 输入框的值没有时区信息，按浏览器本地时区解释后转成 UTC ISO 串。
+ * 解析失败返回 null，由调用方给出「时间无效」提示，不把 NaN 传给后端。
+ */
+export function localInputToIso(value: string): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** 把本地时间格式化成 `datetime-local` 需要的 `YYYY-MM-DDTHH:mm`。 */
+export function toDatetimeLocal(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * 把收件人输入框里的文本解析成地址列表。
+ * 支持 `张三 <zhangsan@example.com>` 与裸地址两种写法，逗号或分号分隔。
+ */
+function parseAddresses(text: string): MailAddress[] {
+  return text
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map((s) => {
+      const match = s.match(/^(.+?)\s*<(.+?)>$/);
+      if (match) {
+        return { name: match[1].trim(), address: match[2].trim() };
+      }
+      return { name: null, address: s };
+    });
+}
+
+/** 自动保存的静默窗口：最后一次编辑后等这么久再落库，避免每次按键都写一次库。 */
+export const DRAFT_AUTOSAVE_DELAY_MS = 3000;
+
+/** 参与草稿落库的字段，与 `save_draft` 命令的参数一一对应。 */
+export interface DraftFields {
+  subject: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  body: string;
+  bodyHtml: string;
+  htmlMode: boolean;
+}
+
+/**
+ * 判定当前内容是否值得落成草稿。
+ *
+ * 空窗口不落库，否则草稿箱会被「打开写信又关掉」产生的空记录塞满。
+ * 附件不参与判定：`save_draft` 不存附件，只有附件的窗口落库后仍是空草稿。
+ */
+export function hasDraftContent(fields: DraftFields): boolean {
+  const body = fields.htmlMode ? fields.bodyHtml : fields.body;
+  return [fields.subject, fields.to, fields.cc, fields.bcc, body].some(
+    (value) => value.trim().length > 0
+  );
+}
+
+/**
+ * 内容指纹，只覆盖真正落库的字段。
+ *
+ * 纯文本模式下 `bodyHtml` 不落库，改它不该触发保存；富文本模式下 `body` 仍会作为
+ * 纯文本兜底落库，所以两种模式都带上 `body`。
+ */
+export function draftFingerprint(fields: DraftFields): string {
+  return JSON.stringify([
+    fields.subject,
+    fields.to,
+    fields.cc,
+    fields.bcc,
+    fields.body,
+    fields.htmlMode ? fields.bodyHtml : "",
+  ]);
+}
+
+export interface DraftAutoSaver {
+  /** 记录当前内容并重置计时；内容为空或与上次已落库内容一致时不安排保存。 */
+  schedule(fields: DraftFields): void;
+  /** 立即落库待保存的编辑，用于窗口关闭前兜底；没有待保存内容时直接返回。 */
+  flush(fields: DraftFields): Promise<void>;
+  /** 放弃待执行的保存，用于发送、定时发送与丢弃。 */
+  cancel(): void;
+  /** 标记内容已由手动保存落库，避免随后的自动保存重复写一次。 */
+  markSaved(fields: DraftFields): void;
+}
+
+/**
+ * 草稿自动保存调度器。
+ *
+ * 抽成不依赖 React 的对象，是为了能用假计时器直接验证「防抖、判空、去重」三条规则，
+ * 而不必渲染整个写信窗口。保存失败时不抛错也不重试，等下一次编辑再存。
+ */
+export function createDraftAutoSaver(
+  save: (fields: DraftFields) => Promise<void>,
+  delayMs = DRAFT_AUTOSAVE_DELAY_MS
+): DraftAutoSaver {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastSaved: string | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  /** 真正落库一次：成功后记录指纹，失败时保留旧指纹，下次编辑仍会重新保存。 */
+  const persist = (fields: DraftFields, fingerprint: string) =>
+    save(fields).then(() => {
+      lastSaved = fingerprint;
+    });
+
+  return {
+    schedule(fields) {
+      clearTimer();
+      if (!hasDraftContent(fields)) return;
+      const fingerprint = draftFingerprint(fields);
+      if (fingerprint === lastSaved) return;
+      timer = setTimeout(() => {
+        timer = null;
+        // 自动保存失败既不提示也不重试，等用户下次编辑再落库
+        void persist(fields, fingerprint).catch(() => {});
+      }, delayMs);
+    },
+    flush(fields) {
+      // 只有计时器还挂着才算「有待保存的编辑」；已经落库的内容不必再写一遍
+      const pending = timer !== null;
+      clearTimer();
+      if (!pending || !hasDraftContent(fields)) return Promise.resolve();
+      const fingerprint = draftFingerprint(fields);
+      if (fingerprint === lastSaved) return Promise.resolve();
+      return persist(fields, fingerprint);
+    },
+    cancel() {
+      clearTimer();
+    },
+    markSaved(fields) {
+      clearTimer();
+      lastSaved = draftFingerprint(fields);
+    },
+  };
+}
+
+export interface AppliedTemplate {
+  subject: string;
+  body: string;
+  bodyHtml: string;
+  htmlMode: boolean;
+}
+
+/**
+ * 套用模板：优先用模板保存时同一形态的正文，另一种形态做一次转换兜底。
+ * 富文本模板必然切到富文本模式；纯文本模板沿用当前模式，避免用户模式被无故切换。
+ * 返回 null 表示模板正文为空（主题有值但正文空时也算不可套用，否则会清空用户已写内容）。
+ */
+export function applyTemplate(
+  template: MailTemplate,
+  currentHtmlMode: boolean
+): AppliedTemplate | null {
+  const hasHtml = template.body_html.trim().length > 0;
+  const hasText = template.body_text.trim().length > 0;
+  if (!hasHtml && !hasText) return null;
+  return {
+    subject: template.subject,
+    htmlMode: hasHtml || currentHtmlMode,
+    bodyHtml: hasHtml ? template.body_html : plainTextToHtml(template.body_text),
+    body: hasText ? template.body_text : htmlToPlainText(template.body_html),
+  };
+}
+
 export interface ComposeInitialData {
   to: string;
   cc: string;
+  /** 密送地址，草稿续写时回填；普通写信默认为空。 */
+  bcc?: string;
   subject: string;
   body: string;
   bodyHtml?: string;
@@ -89,6 +311,11 @@ export interface ComposeInitialData {
   draftId?: string | null;
   /** 从草稿恢复时指定发件账户；统一收件箱下没有 selectedAccountId。 */
   accountId?: string | null;
+  /**
+   * 草稿里记录的发件地址。续写用别名发出的草稿时必须回填，
+   * 否则用户明明用别名保存过，再打开就变回主地址发出去。
+   */
+  fromAddress?: string | null;
 }
 
 export function ComposeWindow({
@@ -99,17 +326,38 @@ export function ComposeWindow({
   initialData?: ComposeInitialData | null;
 }) {
   const { t } = useTranslation();
-  const { accounts, selectedAccountId, sendMail, sending, saveDraft, deleteDraft, loadContacts } =
-    useMailStore();
+  const {
+    accounts,
+    selectedAccountId,
+    sendMail,
+    sending,
+    saveDraft,
+    loadContacts,
+    loadTemplates,
+    saveTemplate,
+    deleteTemplate,
+    scheduleMail,
+    listScheduledMails,
+    cancelScheduledMail,
+    retryScheduledMail,
+    showToast,
+  } = useMailStore();
   const { getSignature, defaultHtmlMode } = useSettingsStore();
   const [accountId, setAccountId] = useState<string | null>(
     initialData?.accountId ?? selectedAccountId ?? null
   );
   const account =
     accounts.find((a) => a.id === accountId) ?? accounts[0];
+  /** 用户选中的发送别名；实际取值每次都按当前账户重算，切换账户不会串账 */
+  const [selectedFromAddress, setSelectedFromAddress] = useState<string | null>(
+    initialData?.fromAddress ?? null
+  );
+  const senderAddress = resolveFromAddress(account, selectedFromAddress);
+  const accountAliases = account?.aliases ?? [];
   const signature = account ? getSignature(account.id) : "";
   const [to, setTo] = useState(initialData?.to || "");
   const [cc, setCc] = useState(initialData?.cc || "");
+  const [bcc, setBcc] = useState(initialData?.bcc || "");
   const [subject, setSubject] = useState(initialData?.subject || "");
   const [body, setBody] = useState(initialData?.body || "");
   const [bodyHtml, setBodyHtml] = useState(initialData?.bodyHtml || "");
@@ -117,6 +365,24 @@ export function ComposeWindow({
   const [error, setError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<ComposeAttachment[]>([]);
   const [draftId, setDraftId] = useState<string | null>(initialData?.draftId ?? null);
+  /** 自动保存回调在防抖计时器里执行，拿不到最新 state，草稿 id 与账户一律走 ref */
+  const draftIdRef = useRef<string | null>(initialData?.draftId ?? null);
+  const accountRef = useRef(account);
+  /** 发送与定时发送期间暂停自动保存：避免在投递过程中再写出一条草稿 */
+  const autoSavePausedRef = useRef(false);
+  /** 草稿是否由自动保存新建：决定「丢弃」时要不要连草稿一起删 */
+  const autoCreatedDraftRef = useRef(false);
+  const [templates, setTemplates] = useState<MailTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
+  /** null 表示收起「存为模板」的名称输入框，字符串表示展开后的输入内容 */
+  const [templateName, setTemplateName] = useState<string | null>(null);
+  /** 定时发送面板是否展开；展开时才读取待发送列表，避免每次开写信窗口都查库 */
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleAt, setScheduleAt] = useState(() => toDatetimeLocal(new Date(Date.now() + 60 * 60 * 1000)));
+  const [scheduledMails, setScheduledMails] = useState<ScheduledMail[]>([]);
+  const [scheduling, setScheduling] = useState(false);
+  /** 本次内容已成功安排发送：窗口里还留着同一份正文，再点「发送」就会重复投递一封 */
+  const [scheduledOk, setScheduledOk] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composeRef = useRef<HTMLDivElement>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -215,6 +481,61 @@ export function ComposeWindow({
     setIsDragging(false);
   };
 
+  // 账户可能被删除或切换，自动保存回调从 ref 读最新值，避免防抖回调闭包里拿到旧账户。
+  useEffect(() => {
+    accountRef.current = account;
+  }, [account]);
+
+  // 发件地址同理走 ref：防抖回调在计时器里执行，读不到最新的选择状态
+  const senderAddressRef = useRef(senderAddress);
+  useEffect(() => {
+    senderAddressRef.current = senderAddress;
+  }, [senderAddress]);
+
+  const autoSaver = useMemo(
+    () =>
+      createDraftAutoSaver(async (fields) => {
+        const acc = accountRef.current;
+        if (!acc) return;
+        const sender = JSON.stringify([
+          { name: acc.display_name || null, address: senderAddressRef.current || acc.email_address },
+        ]);
+        const id = await saveDraft(
+          acc.id,
+          fields.subject,
+          sender,
+          JSON.stringify(parseAddresses(fields.to)),
+          JSON.stringify(parseAddresses(fields.bcc)),
+          fields.body,
+          fields.htmlMode ? fields.bodyHtml : null,
+          draftIdRef.current,
+          true
+        );
+        // 首次自动保存会新建草稿，后续保存与发送必须沿用同一个 id，否则会越存越多条
+        if (draftIdRef.current === null) autoCreatedDraftRef.current = true;
+        draftIdRef.current = id;
+        setDraftId(id);
+      }),
+    [saveDraft]
+  );
+
+  // 打开窗口不算一次编辑：把初始内容登记为「已落库」，用户没动过的回复/转发窗口不会凭空生成草稿。
+  useEffect(() => {
+    autoSaver.markSaved({ subject, to, cc, bcc, body, bodyHtml, htmlMode });
+  }, [autoSaver]);
+
+  // 每次编辑重排计时；空窗口、已定时发送、正在发送三种情况都不排自动保存。
+  useEffect(() => {
+    if (!account || scheduledOk || autoSavePausedRef.current) {
+      autoSaver.cancel();
+      return;
+    }
+    autoSaver.schedule({ subject, to, cc, bcc, body, bodyHtml, htmlMode });
+  }, [autoSaver, account, scheduledOk, subject, to, cc, bcc, body, bodyHtml, htmlMode]);
+
+  // 窗口关闭时放弃未执行的保存：此刻内容要么已发送、要么已手动存草稿、要么用户选择丢弃。
+  useEffect(() => () => autoSaver.cancel(), [autoSaver]);
+
   // 联系人从本地历史邮件聚合，切发件账户时按该账户重新取；失败只意味着没有下拉提示。
   useEffect(() => {
     let cancelled = false;
@@ -225,6 +546,61 @@ export function ComposeWindow({
       cancelled = true;
     };
   }, [accountId, loadContacts]);
+
+  // 模板与账户无关，窗口打开时取一次即可；取失败只意味着少了快捷入口。
+  useEffect(() => {
+    let cancelled = false;
+    void loadTemplates().then((list) => {
+      if (!cancelled) setTemplates(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadTemplates]);
+
+  const handleApplyTemplate = (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    const template = templates.find((item) => item.id === templateId);
+    if (!template) return;
+    const applied = applyTemplate(template, htmlMode);
+    if (!applied) {
+      showToast(t("toast.templateEmpty"), "error");
+      return;
+    }
+    setSubject(applied.subject);
+    setBody(applied.body);
+    setBodyHtml(applied.bodyHtml);
+    setHtmlMode(applied.htmlMode);
+  };
+
+  const handleSaveTemplate = async () => {
+    const name = (templateName ?? "").trim();
+    if (name.length === 0) {
+      setError(t("compose.templateNameRequired"));
+      return;
+    }
+    setError(null);
+    const saved = await saveTemplate({
+      id: crypto.randomUUID(),
+      name,
+      subject,
+      // 只存当前模式下的正文，另一种形态在套用时转换，避免存两份可能不一致的内容
+      body_text: htmlMode ? "" : body,
+      body_html: htmlMode ? bodyHtml : "",
+    });
+    if (!saved) return;
+    setTemplateName(null);
+    setSelectedTemplateId("");
+    setTemplates(await loadTemplates());
+    showToast(t("toast.templateSaved"), "success");
+  };
+
+  const handleDeleteTemplate = async () => {
+    if (selectedTemplateId.length === 0) return;
+    await deleteTemplate(selectedTemplateId);
+    setSelectedTemplateId("");
+    setTemplates(await loadTemplates());
+  };
 
   const suggestions = useMemo(() => {
     if (!showSuggestions) return [];
@@ -261,22 +637,24 @@ export function ComposeWindow({
   // 旧实现直接报「请先选择一个账户」，导致在统一收件箱里根本发不出邮件。
   const showAccountPicker = !selectedAccountId && accounts.length > 1;
 
-  const parseAddresses = (text: string): MailAddress[] => {
-    return text
-      .split(/[,;]/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
-      .map((s) => {
-        const match = s.match(/^(.+?)\s*<(.+?)>$/);
-        if (match) {
-          return { name: match[1].trim(), address: match[2].trim() };
-        }
-        return { name: null, address: s };
-      });
+  /**
+   * 签名拼接只做一次：立即发送与定时发送必须产出完全一致的正文，
+   * 两处各写一份迟早会漏改其中一处。
+   */
+  const buildBodies = () => {
+    const finalBody = signature ? `${body}\n\n-- \n${signature}` : body;
+    const finalHtml = htmlMode
+      ? (signature ? `${bodyHtml}<br><br><div style="color:#666;border-top:1px solid #ccc;padding-top:4px">${signature.replace(/\n/g, "<br>")}</div>` : bodyHtml)
+      : null;
+    return { finalBody, finalHtml };
   };
 
   const handleSend = async () => {
     setError(null);
+    if (scheduledOk) {
+      setError(t("compose.scheduleAlreadyQueued"));
+      return;
+    }
     if (!account) {
       setError(t("compose.noAccount"));
       return;
@@ -289,26 +667,111 @@ export function ComposeWindow({
     }
 
     const ccAddrs = parseAddresses(cc);
+    const bccAddrs = parseAddresses(bcc);
     const fromAddr: MailAddress = {
       name: account.display_name || null,
-      address: account.email_address,
+      address: senderAddress,
     };
 
+    // 投递期间暂停自动保存：此刻再落一条草稿就成了已发内容的残留副本
+    autoSavePausedRef.current = true;
     try {
-      const finalBody = signature ? `${body}\n\n-- \n${signature}` : body;
-      const finalHtml = htmlMode
-        ? (signature ? `${bodyHtml}<br><br><div style="color:#666;border-top:1px solid #ccc;padding-top:4px">${signature.replace(/\n/g, "<br>")}</div>` : bodyHtml)
-        : null;
-      await sendMail(account, fromAddr, toAddrs, ccAddrs, subject, finalBody, finalHtml, attachments);
-      // 发出后原草稿已经没有意义，删掉避免草稿箱里留一条「已发送」的残稿
-      if (draftId) {
-        void deleteDraft(draftId).catch(() => {});
-      }
+      const { finalBody, finalHtml } = buildBodies();
+      await sendMail(account, fromAddr, toAddrs, ccAddrs, bccAddrs, subject, finalBody, finalHtml, attachments, draftIdRef.current);
       onClose();
     } catch (e) {
+      autoSavePausedRef.current = false;
       setError(String(e));
     }
   };
+
+  /** 登记定时发送任务。成功后留在窗口里展示待发送列表，方便用户立刻核对时间。 */
+  const handleSchedule = async () => {
+    setError(null);
+    if (!account) {
+      setError(t("compose.noAccount"));
+      return;
+    }
+    const toAddrs = parseAddresses(to);
+    if (toAddrs.length === 0) {
+      setError(t("compose.noRecipients"));
+      return;
+    }
+    const iso = localInputToIso(scheduleAt);
+    if (!iso) {
+      setError(t("compose.scheduleInvalidTime"));
+      return;
+    }
+    // 前端先拦一次过期时间：后端也会校验，但等一轮 IPC 再报错体验差
+    if (new Date(iso).getTime() <= Date.now()) {
+      setError(t("compose.schedulePastTime"));
+      return;
+    }
+
+    const ccAddrs = parseAddresses(cc);
+    const bccAddrs = parseAddresses(bcc);
+    const fromAddr: MailAddress = {
+      name: account.display_name || null,
+      address: senderAddress,
+    };
+
+    // 定时发送成功后内容已转存待发送表，这段时间同样不该再写草稿
+    autoSavePausedRef.current = true;
+    setScheduling(true);
+    try {
+      const { finalBody, finalHtml } = buildBodies();
+      await scheduleMail(account.id, fromAddr, toAddrs, ccAddrs, bccAddrs, subject, finalBody, finalHtml, attachments, iso);
+      // 内容已经完整存进待发送表，原草稿再留着就是重复内容
+      if (draftId) {
+        void useMailStore.getState().deleteDraft(draftId).catch(() => {});
+        setDraftId(null);
+        draftIdRef.current = null;
+      }
+      setScheduledOk(true);
+      setScheduledMails(await listScheduledMails());
+    } catch (e) {
+      autoSavePausedRef.current = false;
+      setError(String(e));
+    } finally {
+      setScheduling(false);
+    }
+  };
+
+  const handleCancelScheduled = async (id: string) => {
+    if (await cancelScheduledMail(id)) {
+      setScheduledMails(await listScheduledMails());
+    }
+  };
+
+  const handleRetryScheduled = async (id: string) => {
+    if (await retryScheduledMail(id)) {
+      setScheduledMails(await listScheduledMails());
+    }
+  };
+
+  // 面板展开时才读取待发送列表，并订阅后台发送完成事件：
+  // 定时任务由后端线程发出，不刷新列表会让用户一直看到已经发出去的任务。
+  useEffect(() => {
+    if (!showSchedule) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      void listScheduledMails().then((items) => {
+        if (!disposed) setScheduledMails(items);
+      });
+    };
+    refresh();
+    listen("scheduled-mail-updated", refresh)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [showSchedule, listScheduledMails]);
 
   const handleSaveDraft = async () => {
     setError(null);
@@ -317,17 +780,42 @@ export function ComposeWindow({
       return;
     }
 
-    const sender = JSON.stringify([{ name: account.display_name || null, address: account.email_address }]);
+    const sender = JSON.stringify([{ name: account.display_name || null, address: senderAddress }]);
     const recipients = JSON.stringify(parseAddresses(to));
+    const bccRecipients = JSON.stringify(parseAddresses(bcc));
 
     try {
       const htmlContent = htmlMode ? bodyHtml : null;
-      const id = await saveDraft(account.id, subject, sender, recipients, body, htmlContent, draftId);
+      const id = await saveDraft(account.id, subject, sender, recipients, bccRecipients, body, htmlContent, draftIdRef.current);
       setDraftId(id);
+      draftIdRef.current = id;
+      // 内容刚落库，同步指纹，避免 3 秒计时器到点后再写一遍
+      autoSaver.markSaved({ subject, to, cc, bcc, body, bodyHtml, htmlMode });
       onClose();
     } catch (e) {
       setError(String(e));
     }
+  };
+
+  /**
+   * 关闭窗口：先把 3 秒防抖窗口里还没落库的编辑立即存一次。
+   * 否则用户打完最后一句就点 ×，这段内容会凭空丢失。
+   */
+  const handleClose = () => {
+    void autoSaver.flush({ subject, to, cc, bcc, body, bodyHtml, htmlMode }).catch(() => {});
+    onClose();
+  };
+
+  /**
+   * 丢弃这封邮件：自动保存新建过的草稿一并删掉，否则草稿箱会留下用户明确放弃的内容。
+   * 打开时就有 draftId 的既有草稿保持原行为，只关闭窗口不动它。
+   */
+  const handleDiscard = () => {
+    autoSaver.cancel();
+    if (autoCreatedDraftRef.current && draftIdRef.current) {
+      void useMailStore.getState().deleteDraft(draftIdRef.current).catch(() => {});
+    }
+    onClose();
   };
 
   /**
@@ -419,7 +907,7 @@ export function ComposeWindow({
           >
             {windowMode === "maximized" ? <LuMinimize2 size={14} /> : <LuMaximize2 size={14} />}
           </button>
-          <button onClick={onClose} title={t("compose.close")}><LuX size={15} /></button>
+          <button onClick={handleClose} title={t("compose.close")}><LuX size={15} /></button>
         </div>
       </div>
       <div className="compose-form">
@@ -434,6 +922,22 @@ export function ComposeWindow({
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>
                 {a.display_name || a.email_address}
+              </option>
+            ))}
+          </select>
+        )}
+        {accountAliases.length > 0 && (
+          <select
+            className="compose-account-select"
+            title={t("compose.fromAddress")}
+            value={senderAddress}
+            onChange={(e) => setSelectedFromAddress(e.target.value)}
+            disabled={sending}
+          >
+            <option value={account?.email_address ?? ""}>{account?.email_address}</option>
+            {accountAliases.map((alias) => (
+              <option key={alias} value={alias}>
+                {alias}
               </option>
             ))}
           </select>
@@ -470,6 +974,7 @@ export function ComposeWindow({
           )}
         </div>
         <input placeholder={t("compose.ccPlaceholder")} value={cc} onChange={(e) => setCc(e.target.value)} disabled={sending} />
+        <input placeholder={t("compose.bccPlaceholder")} value={bcc} onChange={(e) => setBcc(e.target.value)} disabled={sending} />
         <input placeholder={t("compose.subjectPlaceholder")} value={subject} onChange={(e) => setSubject(e.target.value)} disabled={sending} />
         <div className="compose-body-wrapper">
           <div className="compose-body-toolbar">
@@ -487,6 +992,78 @@ export function ComposeWindow({
             >
               {t("compose.richText")}
             </button>
+            <div className="compose-template-tools">
+              <select
+                className="compose-template-select"
+                value={selectedTemplateId}
+                onChange={(e) => handleApplyTemplate(e.target.value)}
+                disabled={sending || templates.length === 0}
+                title={t("compose.templatePick")}
+              >
+                <option value="">
+                  {templates.length === 0
+                    ? t("compose.templateEmptyHint")
+                    : t("compose.templatePick")}
+                </option>
+                {templates.map((tpl) => (
+                  <option key={tpl.id} value={tpl.id}>
+                    {tpl.name}
+                  </option>
+                ))}
+              </select>
+              {selectedTemplateId.length > 0 && (
+                <button
+                  className="mode-btn"
+                  onClick={() => void handleDeleteTemplate()}
+                  type="button"
+                  title={t("compose.templateDelete")}
+                >
+                  <LuTrash2 size={13} />
+                </button>
+              )}
+              {templateName === null ? (
+                <button
+                  className="mode-btn"
+                  onClick={() => {
+                    setError(null);
+                    setTemplateName("");
+                  }}
+                  type="button"
+                >
+                  {t("compose.templateSave")}
+                </button>
+              ) : (
+                <>
+                  <input
+                    className="compose-template-name"
+                    placeholder={t("compose.templateNamePlaceholder")}
+                    value={templateName}
+                    onChange={(e) => setTemplateName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSaveTemplate();
+                      } else if (e.key === "Escape") {
+                        setTemplateName(null);
+                      }
+                    }}
+                    autoFocus
+                    disabled={sending}
+                  />
+                  <button
+                    className="mode-btn"
+                    onClick={() => void handleSaveTemplate()}
+                    type="button"
+                    disabled={sending}
+                  >
+                    {t("compose.templateSaveConfirm")}
+                  </button>
+                  <button className="mode-btn" onClick={() => setTemplateName(null)} type="button">
+                    {t("compose.templateCancel")}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
           {htmlMode ? (
             <div
@@ -502,6 +1079,62 @@ export function ComposeWindow({
         </div>
       </div>
       {error && <p className="compose-error">{error}</p>}
+      {showSchedule && (
+        <div className="compose-schedule-panel">
+          <div className="compose-schedule-row">
+            <label className="compose-schedule-label">{t("compose.scheduleAt")}</label>
+            <input
+              type="datetime-local"
+              className="compose-schedule-input"
+              value={scheduleAt}
+              min={toDatetimeLocal(new Date())}
+              onChange={(e) => setScheduleAt(e.target.value)}
+              disabled={scheduling || sending || scheduledOk}
+            />
+            <button
+              className="mode-btn"
+              type="button"
+              onClick={() => void handleSchedule()}
+              disabled={scheduling || sending || !to || scheduledOk}
+            >
+              {scheduling ? t("app.loading") : t("compose.scheduleConfirm")}
+            </button>
+            <button className="mode-btn" type="button" onClick={() => setShowSchedule(false)}>
+              {t("compose.scheduleClose")}
+            </button>
+          </div>
+          <p className="compose-schedule-hint">{t("compose.scheduleHint")}</p>
+          {scheduledOk && <p className="compose-schedule-hint">{t("compose.scheduleQueuedHint")}</p>}
+          {scheduledMails.length > 0 && (
+            <ul className="compose-schedule-list">
+              {scheduledMails.map((item) => (
+                <li key={item.id} className={item.status === "failed" ? "failed" : ""}>
+                  <span className="schedule-time">{formatScheduledTime(item.scheduled_at)}</span>
+                  <span className="schedule-subject">{item.subject || t("mail.noSubject")}</span>
+                  <span className="schedule-status">
+                    {item.status === "failed"
+                      ? t("compose.scheduleFailed", { error: item.last_error })
+                      : t("compose.schedulePending")}
+                  </span>
+                  {item.status === "failed" && (
+                    <button className="mode-btn" type="button" onClick={() => void handleRetryScheduled(item.id)}>
+                      {t("compose.scheduleRetry")}
+                    </button>
+                  )}
+                  <button
+                    className="mode-btn"
+                    type="button"
+                    title={t("compose.scheduleCancel")}
+                    onClick={() => void handleCancelScheduled(item.id)}
+                  >
+                    <LuX size={11} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       {attachments.length > 0 && (
         <div className="compose-attachments">
           {attachments.map((att, idx) => (
@@ -513,12 +1146,19 @@ export function ComposeWindow({
         </div>
       )}
       <div className="compose-actions">
-        <button className="send-btn" onClick={handleSend} disabled={sending || !to}>
+        <button className="send-btn" onClick={handleSend} disabled={sending || !to || scheduledOk}>
           {sending ? t("app.loading") : t("compose.send")}
         </button>
-        <button className="draft-btn" onClick={handleSaveDraft}>{t("compose.saveDraft")}</button>
+        <button className="draft-btn" onClick={handleSaveDraft} disabled={scheduledOk}>{t("compose.saveDraft")}</button>
         <button className="attach-btn" onClick={() => fileInputRef.current?.click()} title={t("compose.addAttachment")}><LuPaperclip size={15} /></button>
-        <button className="discard-btn" onClick={onClose}>{t("compose.discard")}</button>
+        <button
+          className={`attach-btn ${showSchedule ? "active" : ""}`}
+          onClick={() => setShowSchedule((open) => !open)}
+          title={t("compose.scheduleSend")}
+        >
+          <LuClock size={15} />
+        </button>
+        <button className="discard-btn" onClick={handleDiscard}>{t("compose.discard")}</button>
         <input
           ref={fileInputRef}
           type="file"

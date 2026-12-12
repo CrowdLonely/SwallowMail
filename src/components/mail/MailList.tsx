@@ -2,9 +2,9 @@ import { useState, useMemo, useRef, useCallback, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import {
   LuSearch, LuX, LuStar, LuFolderInput, LuTrash2, LuRows3, LuRows4,
-  LuPaperclip, LuChevronRight, LuChevronDown, LuArrowUp, LuArrowDown,
+  LuPaperclip, LuChevronRight, LuChevronDown, LuArrowUp, LuArrowDown, LuTag, LuCheck,
 } from "react-icons/lu";
-import { useMailStore, MailMessage } from "../../stores/mailStore";
+import { useMailStore, MailMessage, MailLabel } from "../../stores/mailStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { printMail } from "../../utils/printMail";
 
@@ -77,7 +77,7 @@ function formatSender(from: { name: string | null; address: string }[]): string 
   return sender.name || sender.address.split("@")[0];
 }
 
-export type MailFilterMode = "all" | "unread" | "flagged" | "attachments";
+export type MailFilterMode = "all" | "unread" | "flagged" | "attachments" | "snoozed";
 /** 排序由「类别」与「方向」两个下拉组合而成，避免单个选项文案过长被截断 */
 export type MailSortMode = "date-desc" | "date-asc" | "sender" | "sender-desc";
 
@@ -89,12 +89,25 @@ export type MailSortMode = "date-desc" | "date-asc" | "sender" | "sender-desc";
 export function filterAndSortMessages(
   messages: MailMessage[],
   filterMode: MailFilterMode,
-  sortMode: MailSortMode
+  sortMode: MailSortMode,
+  now: number = Date.now()
 ): MailMessage[] {
+  // 稍后提醒中的邮件从列表隐藏，到点（`snoozed_until <= now`）自动恢复。
+  // 放在这里而不是 SQL 里：统一收件箱与分页天然复用同一套过滤，回归面最小。
+  // 「提醒中」筛选是唯一的例外：它专门列出未到点的邮件，供用户取消或改期。
   let list = messages;
-  if (filterMode === "unread") list = list.filter((m) => !m.is_read);
-  else if (filterMode === "flagged") list = list.filter((m) => m.is_flagged);
-  else if (filterMode === "attachments") list = list.filter((m) => m.has_attachments);
+  if (filterMode === "snoozed") {
+    list = list.filter(
+      (m) => m.snoozed_until && new Date(m.snoozed_until).getTime() > now
+    );
+  } else {
+    list = list.filter(
+      (m) => !m.snoozed_until || new Date(m.snoozed_until).getTime() <= now
+    );
+    if (filterMode === "unread") list = list.filter((m) => !m.is_read);
+    else if (filterMode === "flagged") list = list.filter((m) => m.is_flagged);
+    else if (filterMode === "attachments") list = list.filter((m) => m.has_attachments);
+  }
   const compare = (a: MailMessage, b: MailMessage): number => {
     if (sortMode === "sender" || sortMode === "sender-desc") {
       const cmp = formatSender(a.from).localeCompare(formatSender(b.from));
@@ -121,18 +134,29 @@ export function MailList() {
     searchMessages, clearSearch, toggleFlagged,
     toggleRead, deleteMessage, moveMessage, fetchBody,
     loadMessages, hasMoreMessages, hasMoreOnServer, loadingOlder,
-    loadOlderMessages, folders,
+    loadOlderMessages, folders, snoozeMessage, showToast,
     selectedIds, toggleSelection, selectAllMessages, clearSelection,
     batchMarkRead, batchMarkFlagged, batchDelete, batchMove,
+    labels, selectedLabelId, setMessageLabel, batchSetMessageLabel,
+    virtualFolders, selectedVirtualFolderId,
   } = useMailStore();
   const { listDensity, setListDensity, threadView } = useSettingsStore();
+  /** 标签 ID → 标签对象。标签被删后邮件上的残留 ID 查不到，徽章直接跳过。 */
+  const labelById = useMemo(() => {
+    const map = new Map<string, MailLabel>();
+    for (const label of labels) map.set(label.id, label);
+    return map;
+  }, [labels]);
   const [searchInput, setSearchInput] = useState("");
   const [batchDest, setBatchDest] = useState("");
+  const [batchLabelId, setBatchLabelId] = useState("");
   const [filterMode, setFilterMode] = useState<MailFilterMode>("all");
   const [sortMode, setSortMode] = useState<MailSortMode>("date-desc");
   const listRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; message: MailMessage } | null>(null);
   const [contextMenuMove, setContextMenuMove] = useState(false);
+  const [contextMenuSnooze, setContextMenuSnooze] = useState(false);
+  const [contextMenuLabel, setContextMenuLabel] = useState(false);
   // 会话视图下被手动展开的会话键，展开后在分组行下方缩进列出该会话的其余邮件
   const [expandedThreads, setExpandedThreads] = useState<Set<string>>(new Set());
   // 复选框默认不显示，避免列表里满是勾选框；Shift 点某一行才进入多选模式
@@ -159,6 +183,8 @@ export function MailList() {
     const close = () => {
       setContextMenu(null);
       setContextMenuMove(false);
+      setContextMenuSnooze(false);
+      setContextMenuLabel(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -190,6 +216,8 @@ export function MailList() {
       ? Math.max(8, e.clientY - menuHeight)
       : e.clientY;
     setContextMenuMove(false);
+    setContextMenuSnooze(false);
+    setContextMenuLabel(false);
     setContextMenu({ x, y, message });
   };
 
@@ -197,6 +225,26 @@ export function MailList() {
     action();
     setContextMenu(null);
     setContextMenuMove(false);
+    setContextMenuSnooze(false);
+    setContextMenuLabel(false);
+  };
+
+  /**
+   * 稍后提醒：到点前从列表隐藏，到点自动回来。
+   * `untilMs` 为 null 表示取消提醒；失败要给提示，否则用户以为设置成功但邮件还在。
+   */
+  const handleSnooze = async (messageId: string, untilMs: number | null) => {
+    try {
+      await snoozeMessage(messageId, untilMs === null ? null : new Date(untilMs).toISOString());
+      if (untilMs !== null) {
+        showToast(
+          t("toast.snoozedUntil", { time: new Date(untilMs).toLocaleString(i18n.language) }),
+          "success"
+        );
+      }
+    } catch (e) {
+      showToast(t("toast.snoozeFailed", { error: String(e) }), "error");
+    }
   };
 
   /**
@@ -247,10 +295,33 @@ export function MailList() {
     }
   }, [hasMoreMessages, loading, selectedAccountId, selectedFolder, messages.length, loadMessages]);
 
+  /**
+   * 列表里还有「稍后提醒」未到点的邮件时，定时重算一次当前时间，
+   * 让到点的邮件自动回到列表；没有待提醒邮件就不开定时器，避免空转。
+   */
+  const [snoozeNow, setSnoozeNow] = useState(() => Date.now());
+  // 列表一变就把「当前时间」对齐一次：否则沿用旧时间戳会让早已到点的邮件继续隐藏
+  useEffect(() => {
+    setSnoozeNow(Date.now());
+  }, [messages]);
+  // 是否还有未到点的提醒：到点后时间戳一变就变 false，定时器随之停掉，不会空转
+  const hasPendingSnooze = useMemo(
+    () =>
+      messages.some(
+        (m) => m.snoozed_until && new Date(m.snoozed_until).getTime() > snoozeNow
+      ),
+    [messages, snoozeNow]
+  );
+  useEffect(() => {
+    if (!hasPendingSnooze) return;
+    const timer = setInterval(() => setSnoozeNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [hasPendingSnooze]);
+
   /** 筛选与排序都在前端做，后端仍按日期分页，因此「加载更早」不会因筛选而漏页。 */
   const displayMessages = useMemo(
-    () => filterAndSortMessages(messages, filterMode, sortMode),
-    [messages, filterMode, sortMode]
+    () => filterAndSortMessages(messages, filterMode, sortMode, snoozeNow),
+    [messages, filterMode, sortMode, snoozeNow]
   );
 
   /** 当前筛选结果是否已全部勾选，供工具栏的全选复选框回显 */
@@ -392,6 +463,31 @@ export function MailList() {
     return acc?.display_name || acc?.email_address || null;
   };
 
+  /**
+   * 列表行内的标签徽章。标签是纯本地分类，点徽章不触发任何动作，
+   * 只用来一眼看出这封邮件被归到哪些类别；标签多时按顺序平铺，超出宽度换行。
+   */
+  const renderLabelBadges = (msg: MailMessage) => {
+    if (msg.labels.length === 0) return null;
+    const shown = msg.labels
+      .map((id) => labelById.get(id))
+      .filter((label): label is MailLabel => Boolean(label));
+    if (shown.length === 0) return null;
+    return (
+      <div className="mail-item-labels">
+        {shown.map((label) => (
+          <span
+            key={label.id}
+            className="mail-label-badge"
+            style={label.color ? { borderColor: label.color, color: label.color } : undefined}
+          >
+            {label.name}
+          </span>
+        ))}
+      </div>
+    );
+  };
+
   if (loading) {
     return <div className="mail-list-loading">{t("app.loading")}</div>;
   }
@@ -402,7 +498,11 @@ export function MailList() {
         <h2>
           {searchQuery
             ? `${selectedAccountId ? t("mail.searchResults") : t("mail.searchResultsGlobal")} "${searchQuery}"`
-            : isUnifiedInbox
+            : selectedLabelId
+              ? labelById.get(selectedLabelId)?.name || t("sidebar.labels")
+              : selectedVirtualFolderId
+              ? virtualFolders.find((f) => f.id === selectedVirtualFolderId)?.name || t("sidebar.virtualFolders")
+              : isUnifiedInbox
               ? t("sidebar.unifiedInbox")
               : selectedFolder
                 ? folders.find((f) => f.name === selectedFolder)?.display_name || selectedFolder
@@ -473,6 +573,36 @@ export function MailList() {
             <button className="thread-toggle-btn batch-delete-btn" onClick={handleBatchDelete}>
               <LuTrash2 size={13} /> {t("mail.delete")}
             </button>
+            {labels.length > 0 && (
+              <>
+                <select
+                  className="batch-move-select"
+                  value={batchLabelId}
+                  onChange={(e) => setBatchLabelId(e.target.value)}
+                >
+                  <option value="">{t("mail.batchLabelPlaceholder")}</option>
+                  {labels.map((label) => (
+                    <option key={label.id} value={label.id}>{label.name}</option>
+                  ))}
+                </select>
+                <button
+                  className="thread-toggle-btn"
+                  disabled={!batchLabelId}
+                  title={t("mail.addLabel")}
+                  onClick={() => void batchSetMessageLabel(batchLabelId, true)}
+                >
+                  <LuTag size={13} />
+                </button>
+                <button
+                  className="thread-toggle-btn"
+                  disabled={!batchLabelId}
+                  title={t("mail.removeLabel")}
+                  onClick={() => void batchSetMessageLabel(batchLabelId, false)}
+                >
+                  <LuTag size={13} className="label-remove-icon" />
+                </button>
+              </>
+            )}
           </>
         ) : (
           <>
@@ -485,6 +615,7 @@ export function MailList() {
               <option value="unread">{t("mail.filterUnread")}</option>
               <option value="flagged">{t("mail.filterFlagged")}</option>
               <option value="attachments">{t("mail.filterAttachments")}</option>
+              <option value="snoozed">{t("mail.filterSnoozed")}</option>
             </select>
             <select
               className="list-filter-select"
@@ -596,6 +727,7 @@ export function MailList() {
                     )}
                   </div>
                   <div className="mail-item-preview">{group.latest.preview}</div>
+                  {renderLabelBadges(group.latest)}
                 </div>
                 {group.latest.has_attachments && <span className="attachment-icon"><LuPaperclip size={12} /></span>}
               </div>
@@ -615,6 +747,7 @@ export function MailList() {
                           <span className="mail-item-date">{formatDate(msg.date)}</span>
                         </div>
                         <div className="mail-item-preview">{msg.preview}</div>
+                        {renderLabelBadges(msg)}
                       </div>
                     </div>
                   ))}
@@ -646,6 +779,7 @@ export function MailList() {
                   {msg.subject || t("mail.noSubject")}
                 </div>
                 <div className="mail-item-preview">{msg.preview}</div>
+                {renderLabelBadges(msg)}
               </div>
               {msg.has_attachments && <span className="attachment-icon"><LuPaperclip size={12} /></span>}
             </div>
@@ -716,6 +850,92 @@ export function MailList() {
                         {f.display_name || f.name}
                       </button>
                     ))}
+                </div>
+              )}
+            </>
+          )}
+          <button
+            className="context-menu-item"
+            onClick={() => setContextMenuSnooze((prev) => !prev)}
+          >
+            {t("mail.snooze")} <LuChevronRight size={12} />
+          </button>
+          {contextMenuSnooze && (
+            <div className="context-menu-submenu">
+              <button
+                className="context-menu-item"
+                onClick={() =>
+                  runContextAction(() => { void handleSnooze(contextMenu.message.id, Date.now() + 30 * 60_000); })
+                }
+              >
+                {t("mail.snooze30m")}
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() =>
+                  runContextAction(() => { void handleSnooze(contextMenu.message.id, Date.now() + 60 * 60_000); })
+                }
+              >
+                {t("mail.snooze1h")}
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() =>
+                  runContextAction(() => {
+                    // 明天早上 8 点按本地时区算，用户想的是「上班再看」而不是 24 小时后
+                    const tomorrow = new Date();
+                    tomorrow.setDate(tomorrow.getDate() + 1);
+                    tomorrow.setHours(8, 0, 0, 0);
+                    void handleSnooze(contextMenu.message.id, tomorrow.getTime());
+                  })
+                }
+              >
+                {t("mail.snoozeTomorrow")}
+              </button>
+              {contextMenu.message.snoozed_until && (
+                <button
+                  className="context-menu-item"
+                  onClick={() =>
+                    runContextAction(() => { void handleSnooze(contextMenu.message.id, null); })
+                  }
+                >
+                  {t("mail.snoozeCancel")}
+                </button>
+              )}
+            </div>
+          )}
+          {labels.length > 0 && (
+            <>
+              <button
+                className="context-menu-item"
+                onClick={() => setContextMenuLabel((prev) => !prev)}
+              >
+                {t("mail.labels")} <LuChevronRight size={12} />
+              </button>
+              {contextMenuLabel && (
+                <div className="context-menu-submenu">
+                  {labels.map((label) => {
+                    const assigned = contextMenu.message.labels.includes(label.id);
+                    return (
+                      <button
+                        key={label.id}
+                        className="context-menu-item label-menu-item"
+                        onClick={() =>
+                          runContextAction(() => {
+                            void setMessageLabel(contextMenu.message.id, label.id, !assigned);
+                          })
+                        }
+                      >
+                        <span
+                          className="label-dot"
+                          style={label.color ? { background: label.color } : undefined}
+                        />
+                        <span className="context-menu-label-name">{label.name}</span>
+                        {/* 已打的标签显示勾选，用户可据此点一下即摘掉 */}
+                        {assigned ? <LuCheck size={12} className="context-menu-check" /> : null}
+                      </button>
+                    )
+                  })}
                 </div>
               )}
             </>

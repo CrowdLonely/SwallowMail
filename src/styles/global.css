@@ -274,6 +274,55 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   text-align: center;
 }
 
+/* 分类标签：全局列表，与账户无关；条目多了自己滚动，不挤压账户列表 */
+.label-list {
+  max-height: 32%;
+  overflow-y: auto;
+  padding: 6px 0 8px;
+  border-top: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+.label-list-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 16px 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.label-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 16px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.label-item:hover { background: var(--color-bg-hover); }
+.label-item.active { background: var(--color-bg-active); font-weight: 600; }
+/* 颜色点：未设置颜色时回落到主色，保证任何标签都能看见 */
+.label-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  flex-shrink: 0;
+}
+.label-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 20px;
+}
+
+/* 虚拟文件夹：复用标签条目的样式，只把颜色点换成方形，区分「智能视图」与「分类标签」 */
+.virtual-folder-dot {
+  border-radius: 2px;
+  background: var(--color-text-muted);
+}
+
 .sidebar-footer {
   padding: 12px 16px;
   border-top: 1px solid var(--color-border);
@@ -445,6 +494,27 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 .mail-item-date { font-size: 12px; color: var(--color-text-muted); flex-shrink: 0; white-space: nowrap; }
 .mail-item-subject { font-size: 13px; color: var(--color-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mail-item-preview { font-size: 12px; color: var(--color-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+/* 标签徽章：贴在预览下方一行，标签多时换行，不挤掉主题与预览 */
+.mail-item-labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.mail-label-badge {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  color: var(--color-text-secondary);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 批量摘标签按钮用淡色区分「加」与「摘」，避免两个同样的图标分不清 */
+.label-remove-icon { opacity: 0.55; }
 
 /* === Mail Reader === */
 .mail-reader-panel {
@@ -560,6 +630,13 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   font-size: 12px;
 }
 .remote-image-banner button:hover { background: var(--color-primary-hover); }
+/* 按钮组：三个入口（显示 / 始终允许 / 始终拦截 / 恢复全局）在窄窗口下要能换行 */
+.remote-image-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
 
 .mail-html-frame {
   display: block;
@@ -653,6 +730,21 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 :root.dark .hint { background: #422006; }
 .error { color: var(--color-danger); font-size: 13px; }
 
+/* 设备码授权：用户码需要能一眼抄到浏览器里，放大加宽字距 */
+.oauth-code {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 4px;
+  text-align: center;
+  padding: 10px;
+  border: 1px dashed var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text);
+  user-select: all;
+}
+
 /* 连接测试结果：IMAP / SMTP 分两行，失败行直接展示后端返回的原始错误 */
 .connection-test-result {
   display: flex;
@@ -706,6 +798,7 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 .compose-window.minimized .compose-form,
 .compose-window.minimized .compose-actions,
 .compose-window.minimized .compose-error,
+.compose-window.minimized .compose-schedule-panel,
 .compose-window.minimized .compose-attachments { display: none; }
 
 .compose-header {
@@ -973,6 +1066,25 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 .mode-btn:hover { background: var(--color-bg-hover); }
 .mode-btn.active { background: var(--color-primary); color: white; border-color: var(--color-primary); }
 
+.compose-template-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.compose-template-select,
+.compose-template-name {
+  padding: 3px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 3px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 12px;
+  max-width: 170px;
+}
+.compose-template-name { max-width: 130px; }
+.compose-template-select:disabled { opacity: 0.6; cursor: not-allowed; }
+
 .compose-html-editor {
   flex: 1;
   padding: 8px;
@@ -1165,6 +1277,18 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   max-height: 220px;
   overflow-y: auto;
 }
+/* 标签子菜单项：颜色点 + 名称 + 已选勾，名称占满剩余宽度把勾推到右端 */
+.label-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.context-menu-label-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.context-menu-check { margin-left: auto; color: var(--color-primary); flex-shrink: 0; }
 
 /* === 写信窗口拖放附件 === */
 .compose-window.dragging { border-color: var(--color-primary, #4a90d9); }
@@ -1288,6 +1412,18 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   color: var(--color-text);
   font-size: 13px;
 }
+.settings-row input.settings-input {
+  /* 与 settings-row 里的 select 同宽同高，避免输入框与下拉框错位 */
+  width: var(--control-width);
+  max-width: 100%;
+  height: var(--control-height);
+  padding: 0 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 13px;
+}
 .signature-editor {
   width: 100%;
   padding: 8px;
@@ -1314,6 +1450,38 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 }
 .save-sig-btn:hover { background: var(--color-primary-hover); }
 .settings-hint { font-size: 13px; color: var(--color-text-muted); }
+
+/* === 快捷键设置 === */
+/* 键位按钮等宽等距，改键后长度变化（如 Ctrl + Shift + N）不会把行内其他元素挤走 */
+.shortcut-key {
+  min-width: 140px;
+  padding: 5px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  cursor: pointer;
+  font-size: 13px;
+  font-family: inherit;
+  text-align: center;
+}
+.shortcut-key:hover { border-color: var(--color-primary); }
+/* 捕获态用主色描边提示「正在监听下一个按键」 */
+.shortcut-key.capturing {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: white;
+}
+.shortcut-reset {
+  padding: 5px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text);
+  cursor: pointer;
+  font-size: 13px;
+}
+.shortcut-reset:hover { border-color: var(--color-primary); color: var(--color-primary); }
 
 /* === Account Edit Button === */
 /* 两个按钮统一放进 .account-actions：旧实现给每个按钮都设 margin-left:auto，
@@ -1380,6 +1548,44 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   font-size: 14px;
 }
 .attach-btn:hover { background: var(--color-bg-hover); }
+.attach-btn.active { background: var(--color-primary); color: white; border-color: var(--color-primary); }
+
+/* === Compose Schedule Panel === */
+.compose-schedule-panel {
+  padding: 8px 16px 12px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-hover);
+}
+.compose-schedule-row { display: flex; align-items: center; gap: 8px; }
+.compose-schedule-label { font-size: 12px; color: var(--color-text-secondary); }
+.compose-schedule-input {
+  padding: 3px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 3px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 12px;
+}
+.compose-schedule-hint { margin: 6px 0 0; font-size: 11px; color: var(--color-text-muted); }
+.compose-schedule-list { margin: 8px 0 0; padding: 0; list-style: none; max-height: 110px; overflow-y: auto; }
+.compose-schedule-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  border-top: 1px dashed var(--color-border);
+}
+.compose-schedule-list li.failed .schedule-status { color: var(--color-danger); }
+.schedule-time { flex-shrink: 0; color: var(--color-text-secondary); }
+.schedule-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.schedule-status { flex-shrink: 0; color: var(--color-text-muted); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* === Checkbox Label === */
 .checkbox-label {
@@ -1498,6 +1704,180 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   font-size: 12px;
 }
 .rule-add-form button:disabled { opacity: 0.5; }
+/* 一条条件独占一行：条件之间是「且」，逐行阅读比横向滚动更直观 */
+.rule-condition-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 100%;
+}
+.rule-condition-join {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+/* 条件行里的删除按钮是次要操作，不能沿用主按钮的实心蓝 */
+.rule-condition-row button {
+  background: none;
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  padding: 2px 6px;
+}
+.rule-condition-row button:hover:not(:disabled) { color: var(--color-danger); }
+
+/* 标签管理：与规则管理同构，只是每行多一个取色控件 */
+.settings-label-list {
+  margin: 6px 0;
+}
+.settings-label-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.settings-label-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 4px;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+}
+.settings-label-name:focus {
+  outline: none;
+  background: var(--color-bg);
+  border-color: var(--color-border);
+}
+.settings-label-delete {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--color-text-muted);
+}
+.settings-label-delete:hover { color: var(--color-danger); }
+/* 取色控件压扁成小方块，避免默认尺寸把整行撑高 */
+.label-color-input {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.label-add-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+.label-add-form input[type="text"] { flex: 1 1 auto; min-width: 0; }
+.label-add-form button {
+  padding: 3px 10px;
+  background: var(--color-primary);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.label-add-form button:disabled { opacity: 0.5; }
+
+/* === Virtual Folder Manager === */
+/* 条件摘要用弱化色，和名称拉开层级，扫列表时先看到名字再看条件 */
+.virtual-folder-name {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.virtual-folder-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-muted);
+}
+.virtual-folder-edit {
+  padding: 2px 8px;
+  font-size: 12px;
+  background: none;
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.virtual-folder-edit:hover { color: var(--color-text); background: var(--color-bg-hover); }
+/* 编辑表单逐行排布：条件多时横排会挤成一团，用户看不清哪个控件对应哪条条件 */
+.virtual-folder-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+}
+.virtual-folder-form input[type="text"] { width: 100%; }
+.virtual-folder-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.virtual-folder-field > span {
+  flex-shrink: 0;
+  min-width: 72px;
+  color: var(--color-text-muted);
+}
+.virtual-folder-field > select {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-height);
+  padding: 0 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+}
+.virtual-folder-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+}
+.virtual-folder-checks label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.virtual-folder-actions {
+  display: flex;
+  gap: 8px;
+}
+.virtual-folder-actions button {
+  padding: 3px 12px;
+  font-size: 12px;
+  background: var(--color-primary);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.virtual-folder-actions button:last-child {
+  background: none;
+  color: var(--color-text-muted);
+  border: 1px solid var(--color-border);
+}
+.virtual-folder-actions button:disabled { opacity: 0.5; }
 
 /* === Folder Mapping Manager === */
 .folder-mapping-manager > select {

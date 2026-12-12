@@ -12,11 +12,14 @@ function message(overrides: Partial<MailMessage>): MailMessage {
     from: [{ name: null, address: "sender@example.com" }],
     to: [{ name: null, address: "me@example.com" }],
     cc: [],
+    bcc: [],
     date: "2026-10-20T10:00:00Z",
     is_read: true,
     is_flagged: false,
     has_attachments: false,
     preview: "",
+    snoozed_until: null,
+    labels: [],
     ...overrides,
   } as MailMessage;
 }
@@ -74,6 +77,64 @@ describe("邮件列表筛选排序", () => {
     const original = [...all];
     filterAndSortMessages(all, "all", "date-asc");
     expect(all).toEqual(original);
+  });
+
+  it("稍后提醒未到点的邮件从列表隐藏，到点的自动回来", () => {
+    const now = Date.parse("2026-10-22T12:00:00Z");
+    const future = message({
+      id: "snoozed-future",
+      snoozed_until: "2026-10-22T13:00:00Z",
+    });
+    const due = message({
+      id: "snoozed-due",
+      snoozed_until: "2026-10-22T11:00:00Z",
+    });
+
+    const result = filterAndSortMessages([future, due], "all", "date-desc", now);
+    expect(result.map((m) => m.id)).toEqual(["snoozed-due"]);
+  });
+
+  it("到点边界取等号：正好等于当前时间视为已到点", () => {
+    const now = Date.parse("2026-10-22T12:00:00Z");
+    const boundary = message({
+      id: "snoozed-boundary",
+      snoozed_until: "2026-10-22T12:00:00Z",
+    });
+    // 同时给一封未到点的邮件，否则「去掉过滤」也能通过，用例锁不住边界
+    const future = message({
+      id: "snoozed-future",
+      snoozed_until: "2026-10-22T12:00:01Z",
+    });
+    expect(
+      filterAndSortMessages([boundary, future], "all", "date-desc", now).map((m) => m.id)
+    ).toEqual(["snoozed-boundary"]);
+  });
+
+  it("未设置提醒的邮件不受过滤影响", () => {
+    const now = Date.parse("2026-10-22T12:00:00Z");
+    const result = filterAndSortMessages(all, "all", "date-desc", now);
+    expect(result).toHaveLength(all.length);
+  });
+
+  it("「提醒中」筛选只列未到点的邮件，供用户取消或改期", () => {
+    const now = Date.parse("2026-10-22T12:00:00Z");
+    const future = message({
+      id: "snoozed-future",
+      snoozed_until: "2026-10-22T13:00:00Z",
+    });
+    const due = message({
+      id: "snoozed-due",
+      snoozed_until: "2026-10-22T11:00:00Z",
+    });
+    const plain = message({ id: "plain" });
+
+    const result = filterAndSortMessages(
+      [future, due, plain],
+      "snoozed",
+      "date-desc",
+      now
+    );
+    expect(result.map((m) => m.id)).toEqual(["snoozed-future"]);
   });
 });
 

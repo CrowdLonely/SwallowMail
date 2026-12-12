@@ -6,6 +6,13 @@ import {
 } from "react-icons/lu";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useMailStore, MailMessage, Attachment } from "../../stores/mailStore";
+import { useSettingsStore } from "../../stores/settingsStore";
+import {
+  remoteImageDecision,
+  remoteImageSenderKey,
+  resolveRemoteImagePolicy,
+  shouldStripRemoteImages,
+} from "../../utils/remoteImages";
 import { ComposeInitialData } from "../compose/ComposeWindow";
 import { printMail } from "../../utils/printMail";
 
@@ -187,8 +194,9 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
     selectedMail, selectedAccountId, accounts, folders,
     fetchBody, loading, toggleRead, toggleFlagged, deleteMessage,
     threadMessages, threadLoading, loadThread, clearThread, saveAttachment, openAttachment,
-    moveMessage,
+    moveMessage, remoteImageSenders, setRemoteImageSender, clearRemoteImageSender,
   } = useMailStore();
+  const remoteImagesPolicy = useSettingsStore((s) => s.remoteImagesPolicy);
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [showImages, setShowImages] = useState(false);
   const isDark = useIsDarkMode();
@@ -337,10 +345,16 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
   };
 
   const showThread = threadMessages.length > 1;
-  // 默认屏蔽远程图片；用户点「显示图片」后渲染原始 HTML
-  const guardedHtml = selectedMail?.body_html && !showImages
+  // 决策链：发件人记忆 > 全局档。always 直接放行，block 拦截且不给入口，
+  // banner（默认）拦截并给「显示图片」按钮。
+  const senderAddress = remoteImageSenderKey(selectedMail.from);
+  const senderPolicy = remoteImageSenders.find((item) => item.address === senderAddress)?.policy;
+  const effectivePolicy = resolveRemoteImagePolicy(remoteImagesPolicy, senderPolicy);
+  const imageDecision = remoteImageDecision(effectivePolicy);
+  const stripImages = shouldStripRemoteImages(effectivePolicy, showImages);
+  const guardedHtml = selectedMail.body_html && stripImages
     ? stripRemoteImages(selectedMail.body_html)
-    : { html: selectedMail?.body_html ?? "", blocked: 0 };
+    : { html: selectedMail.body_html ?? "", blocked: 0 };
 
   return (
     <div className="mail-reader">
@@ -463,10 +477,29 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
               </div>
             )}
 
-            {guardedHtml.blocked > 0 && (
+            {/* 只有「拦截但给入口」这一档才显示横幅：始终拦截档按用户要求
+                静默拦截，不弹提示也不给任何按钮 */}
+            {imageDecision.showable && guardedHtml.blocked > 0 && (
               <div className="remote-image-banner">
                 <span>{t("mail.remoteImagesBlocked", { count: guardedHtml.blocked })}</span>
-                <button onClick={() => setShowImages(true)}>{t("mail.showImages")}</button>
+                <div className="remote-image-actions">
+                  <button onClick={() => setShowImages(true)}>{t("mail.showImages")}</button>
+                  {senderAddress && (
+                    <>
+                      <button onClick={() => void setRemoteImageSender(senderAddress, "allow")}>
+                        {t("mail.alwaysShowImagesFromSender")}
+                      </button>
+                      <button onClick={() => void setRemoteImageSender(senderAddress, "block")}>
+                        {t("mail.neverShowImagesFromSender")}
+                      </button>
+                    </>
+                  )}
+                  {senderPolicy && (
+                    <button onClick={() => void clearRemoteImageSender(senderAddress)}>
+                      {t("mail.followGlobalImagePolicy")}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

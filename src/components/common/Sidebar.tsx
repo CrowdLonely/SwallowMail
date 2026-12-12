@@ -3,10 +3,41 @@ import { useTranslation } from "react-i18next";
 import {
   LuInbox, LuSend, LuFilePen, LuTrash2, LuTriangleAlert, LuArchive,
   LuStar, LuFlame, LuFolder, LuMailOpen, LuRefreshCw, LuPencil,
-  LuPlus, LuSettings, LuSquarePen, LuMailPlus, LuChevronDown, LuChevronRight,
+  LuPlus, LuSettings, LuSquarePen, LuMailPlus, LuChevronDown, LuChevronRight, LuTag, LuFolderOpen,
 } from "react-icons/lu";
-import { useMailStore, MailFolder, buildFolderTree, flattenFolderTree } from "../../stores/mailStore";
+import { useMailStore, MailFolder, buildFolderTree, flattenFolderTree, type VirtualFolder } from "../../stores/mailStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+
+/**
+ * 虚拟文件夹的悬停提示：把条件拼成一句人话。
+ *
+ * 侧边栏只显示名称，用户看不到「这条视图到底筛了什么」，加个提示避免点进去
+ * 才发现结果是空的。条件为空时明确写「全部邮件」。
+ */
+function virtualFolderHint(
+  folder: VirtualFolder,
+  accountName: string | null,
+  labelName: string | null,
+  texts: {
+    all: string;
+    inbox: string;
+    unread: string;
+    flagged: string;
+    attachments: string;
+    label: string;
+    keyword: string;
+  },
+): string {
+  const parts: string[] = [];
+  parts.push(accountName ?? texts.all);
+  if (folder.inbox_only) parts.push(texts.inbox);
+  if (folder.unread_only) parts.push(texts.unread);
+  if (folder.flagged_only) parts.push(texts.flagged);
+  if (folder.has_attachments_only) parts.push(texts.attachments);
+  if (labelName) parts.push(`${texts.label}${labelName}`);
+  if (folder.keyword.trim()) parts.push(`${texts.keyword}${folder.keyword.trim()}`);
+  return parts.join(" · ");
+}
 
 /** 应用图标与安装包、任务栏用的是同一张，避免标题栏图标和托盘/快捷方式对不上 */
 const APP_ICON_URL = new URL("../../../app-icon-trimmed.png", import.meta.url).href;
@@ -35,6 +66,8 @@ export function Sidebar({ onCompose, onSettings, onEditAccount, onAddAccount }: 
     loadFolders, loadMessages, syncFolder, syncUnreadFromServer,
     syncing, unifiedUnread, fetchNow, refreshFolders, markFolderRead,
     setFolderSubscribed,
+    labels, selectedLabelId, selectLabel,
+    virtualFolders, selectedVirtualFolderId, selectVirtualFolder,
   } = useMailStore();
   const { sidebarWidth } = useSettingsStore();
   const [folderMenu, setFolderMenu] = useState<{
@@ -221,6 +254,61 @@ export function Sidebar({ onCompose, onSettings, onEditAccount, onAddAccount }: 
           </div>
         ))}
       </div>
+
+      {virtualFolders.length > 0 && (
+        <div className="label-list virtual-folder-list">
+          <div className="label-list-header">
+            <LuFolderOpen size={13} />
+            {t("sidebar.virtualFolders")}
+          </div>
+          {virtualFolders.map((folder) => (
+            <div
+              key={folder.id}
+              className={`label-item ${selectedVirtualFolderId === folder.id ? "active" : ""}`}
+              onClick={() => void selectVirtualFolder(folder.id)}
+              title={virtualFolderHint(
+                folder,
+                accounts.find((a) => a.id === folder.account_id)?.display_name ?? null,
+                folder.label_id ? labels.find((l) => l.id === folder.label_id)?.name ?? null : null,
+                {
+                  all: t("sidebar.virtualFolderHintAll"),
+                  inbox: t("sidebar.virtualFolderHintInbox"),
+                  unread: t("sidebar.virtualFolderHintUnread"),
+                  flagged: t("sidebar.virtualFolderHintFlagged"),
+                  attachments: t("sidebar.virtualFolderHintAttachments"),
+                  label: t("sidebar.virtualFolderHintLabel"),
+                  keyword: t("sidebar.virtualFolderHintKeyword"),
+                }
+              )}
+            >
+              <span className="label-dot virtual-folder-dot" />
+              <span className="label-name">{folder.name}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {labels.length > 0 && (
+        <div className="label-list">
+          <div className="label-list-header">
+            <LuTag size={13} />
+            {t("sidebar.labels")}
+          </div>
+          {labels.map((label) => (
+            <div
+              key={label.id}
+              className={`label-item ${selectedLabelId === label.id ? "active" : ""}`}
+              onClick={() => void selectLabel(label.id)}
+            >
+              <span
+                className="label-dot"
+                style={label.color ? { background: label.color } : undefined}
+              />
+              <span className="label-name">{label.name}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="sidebar-footer">
         {accounts.length > 0 && (

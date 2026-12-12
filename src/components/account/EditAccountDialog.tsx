@@ -3,6 +3,19 @@ import { useTranslation } from "react-i18next";
 import { LuX } from "react-icons/lu";
 import { useMailStore, MailAccount } from "../../stores/mailStore";
 
+/**
+ * 别名输入框按逗号分隔录入，保存时去掉空白与重复项。
+ * 不做邮箱格式校验：服务商对别名的限制各不相同，前端拦一道反而会误伤（如带显示名的地址）。
+ */
+export function parseAliases(text: string): string[] {
+  const unique = new Set<string>();
+  for (const part of text.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0) unique.add(trimmed);
+  }
+  return [...unique];
+}
+
 export function EditAccountDialog({ accountId, onClose }: { accountId: string; onClose: () => void }) {
   const { t } = useTranslation();
   const { accounts, updateAccount, deleteAccount } = useMailStore();
@@ -15,9 +28,13 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
   const [username, setUsername] = useState(existing?.username || "");
   const [password, setPassword] = useState(existing?.password || "");
   const [useSsl, setUseSsl] = useState(existing?.use_ssl ?? true);
+  const [aliases, setAliases] = useState((existing?.aliases ?? []).join(", "));
   const [error, setError] = useState<string | null>(null);
 
   if (!existing) return null;
+
+  /** 微软消费级邮箱只能走 OAuth2，密码字段对它没有意义，也不该让用户误改 */
+  const isOAuth2 = existing.auth_type === "oauth2";
 
   const handleSave = async () => {
     setError(null);
@@ -31,6 +48,7 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
       username,
       password,
       use_ssl: useSsl,
+      aliases: parseAliases(aliases),
     };
     try {
       await updateAccount(updated);
@@ -79,16 +97,31 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
           </label>
           <label>
             {t("account.username")}
-            <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} />
+            {/* XOAUTH2 的用户身份就是 username，OAuth2 账户改错会直接认证失败，故锁死 */}
+            <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} disabled={isOAuth2} />
           </label>
-          <label>
-            {t("account.password")}
-            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
-          </label>
+          {isOAuth2 ? (
+            <p className="hint">{t("account.oauthAccountHint")}</p>
+          ) : (
+            <label>
+              {t("account.password")}
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            </label>
+          )}
           <label className="checkbox-label">
             <input type="checkbox" checked={useSsl} onChange={(e) => setUseSsl(e.target.checked)} />
             {t("account.useSsl")}
           </label>
+          <label>
+            {t("account.aliases")}
+            <input
+              type="text"
+              value={aliases}
+              onChange={(e) => setAliases(e.target.value)}
+              placeholder={t("account.aliasesPlaceholder")}
+            />
+          </label>
+          <p className="hint">{t("account.aliasesHint")}</p>
           {error && <p className="error">{error}</p>}
           <div className="form-actions">
             <button className="danger-btn" onClick={handleDelete}>{t("account.delete")}</button>

@@ -2,6 +2,24 @@ import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../i18n";
 import { useSettingsStore } from "./settingsStore";
+import {
+  NotificationPolicy,
+  shouldNotifyNewMail,
+} from "../utils/notifications";
+import {
+  RemoteImageSender,
+  RemoteImageSenderPolicy,
+} from "../utils/remoteImages";
+
+/** 取当前通知策略快照。两处通知点共用，避免各自从设置 store 里拼字段。 */
+function currentNotificationPolicy(): NotificationPolicy {
+  const s = useSettingsStore.getState();
+  return {
+    enabled: s.notificationsEnabled,
+    scope: s.notificationScope,
+    mutedAccountIds: s.mutedAccountIds,
+  };
+}
 
 export interface Toast {
   id: string;
@@ -30,6 +48,12 @@ export interface MailAccount {
   /** 后端返回的是解密后的明文密码（本地 SQLite 里以 AES-256-GCM 加密存储）。 */
   password: string;
   use_ssl: boolean;
+  /** 认证方式：password 为密码/授权码登录，oauth2 为微软设备码授权（Outlook / Hotmail 只能走这条） */
+  auth_type?: "password" | "oauth2";
+  /** OAuth2 的 refresh token，仅 auth_type 为 oauth2 时存在 */
+  refresh_token?: string | null;
+  /** 该账户可用的发送别名（额外发件地址），写信页可从中选发件人 */
+  aliases?: string[];
 }
 
 export interface MailFolder {
@@ -59,6 +83,7 @@ export interface MailMessage {
   from: MailAddress[];
   to: MailAddress[];
   cc: MailAddress[];
+  bcc: MailAddress[];
   date: string | null;
   is_read: boolean;
   is_flagged: boolean;
@@ -67,6 +92,11 @@ export interface MailMessage {
   body_text: string | null;
   body_html: string | null;
   attachments: Attachment[];
+  // 稍后提醒到期时间（ISO 字符串）。为 null 表示正常显示，
+  // 大于当前时间时列表隐藏该邮件，到点自动重新出现。纯本地视图状态。
+  snoozed_until: string | null;
+  /** 已打的分类标签 ID 列表。纯本地多对多关联，后端查询时统一补齐。 */
+  labels: string[];
 }
 
 export interface ComposeAttachment {
@@ -75,15 +105,71 @@ export interface ComposeAttachment {
   data: number[];
 }
 
+export type RuleField = "subject" | "from" | "to";
+export type RuleOperator = "contains" | "equals" | "startswith" | "endswith";
+export type RuleActionKey = "move-to" | "mark-read" | "mark-flagged" | "delete" | "add-label";
+
+/**
+ * 规则的一条匹配条件。同一条规则的多个条件是「且」关系：全部命中才算规则命中；
+ * 没有条件的规则不命中任何邮件（后端同口径），避免空规则把全部新邮件都处理掉。
+ */
+export interface RuleCondition {
+  field: RuleField;
+  operator: RuleOperator;
+  value: string;
+}
+
 export interface MailRule {
   id: string;
   account_id: string;
-  field: "subject" | "from" | "to";
-  operator: "contains" | "equals" | "startswith" | "endswith";
-  value: string;
-  action: "move-to" | "mark-read" | "mark-flagged" | "delete";
+  conditions: RuleCondition[];
+  action: RuleActionKey;
   action_value: string;
   enabled: boolean;
+}
+
+/**
+ * 用户自建写信模板。不做账户隔离：同一份固定文案在任何账户下都能用。
+ * 正文分纯文本与富文本两份，套用时按当前编辑模式取对应的一份，避免有损转换。
+ */
+export interface MailTemplate {
+  id: string;
+  name: string;
+  subject: string;
+  body_text: string;
+  body_html: string;
+}
+
+/**
+ * 用户自建分类标签。纯本地能力：只维护「邮件 ↔ 标签」的本地关联，不回写服务器 IMAP 关键字。
+ * 与模板一样不按账户隔离，同一份标签在任何账户下通用。
+ */
+export interface MailLabel {
+  id: string;
+  name: string;
+  /** 十六进制颜色（如 `#3b82f6`）；空串表示由界面回落到默认配色。 */
+  color: string;
+}
+
+/**
+ * 用户自建的虚拟文件夹（智能文件夹）：按条件聚合跨账户、跨文件夹的邮件。
+ *
+ * 只存筛选条件，不存邮件 ID——查询时实时求值，新到达的邮件自动落进符合条件的视图。
+ */
+export interface VirtualFolder {
+  id: string;
+  name: string;
+  /** 限定账户；null 表示全部账户。 */
+  account_id: string | null;
+  /** 只看收件箱，排除已发送、草稿、垃圾等文件夹。 */
+  inbox_only: boolean;
+  unread_only: boolean;
+  flagged_only: boolean;
+  has_attachments_only: boolean;
+  /** 限定某个标签；null 表示不限标签。 */
+  label_id: string | null;
+  /** 关键词，匹配主题/发件人/收件人；空串表示不按关键词过滤。 */
+  keyword: string;
 }
 
 export interface FolderMapping {
@@ -91,6 +177,29 @@ export interface FolderMapping {
   drafts: string | null;
   trash: string | null;
   junk: string | null;
+}
+
+/**
+ * 定时发送任务。定时是纯本地能力：应用运行期间由后端每 30 秒检查一次到期任务，
+ * 应用未运行时不发送，因此界面上要明确提示这一点。
+ */
+export interface ScheduledMail {
+  id: string;
+  account_id: string;
+  from: MailAddress;
+  to: MailAddress[];
+  cc: MailAddress[];
+  bcc: MailAddress[];
+  subject: string;
+  body_text: string;
+  body_html: string | null;
+  /** 只带附件元数据，正文由后端在发送时读取 */
+  attachments: Attachment[];
+  scheduled_at: string;
+  created_at: string;
+  /** pending=待发送，sending=正在发送，failed=发送失败待处理 */
+  status: "pending" | "sending" | "failed";
+  last_error: string;
 }
 
 /** 收件人自动补全用的联系人：从本地历史邮件的发件人与收件人聚合而来。 */
@@ -233,6 +342,22 @@ interface MailState {
   selectedFolder: string | null;
   selectedMail: MailMessage | null;
   isUnifiedInbox: boolean;
+  /** 全部标签（全局，不按账户隔离）。 */
+  labels: MailLabel[];
+  /**
+   * 当前正在按标签筛选的标签 ID。非空时列表内容来自标签的跨账户查询，
+   * 与 `selectedAccountId` / `selectedFolder` / `isUnifiedInbox` 互斥。
+   */
+  selectedLabelId: string | null;
+  /** 全部虚拟文件夹（全局，不按账户隔离）。 */
+  virtualFolders: VirtualFolder[];
+  /** 发件人级远程图片记忆（全局，不按账户隔离）；命中时覆盖设置里的全局档。 */
+  remoteImageSenders: RemoteImageSender[];
+  /**
+   * 当前正在浏览的虚拟文件夹 ID。非空时列表内容来自条件查询，
+   * 与账户 / 文件夹 / 统一收件箱 / 标签视图四者互斥。
+   */
+  selectedVirtualFolderId: string | null;
   loading: boolean;
   syncing: boolean;
   sending: boolean;
@@ -288,9 +413,30 @@ interface MailState {
   loadMessages: (accountId: string, folder: string, limit?: number, offset?: number, append?: boolean, silent?: boolean) => Promise<void>;
   loadUnifiedInbox: (silent?: boolean, extraByAccount?: Record<string, number>) => Promise<void>;
   fetchBody: (account: MailAccount, messageId: string, folderName: string, uid: number) => Promise<MailMessage>;
-  sendMail: (account: MailAccount, from: MailAddress, to: MailAddress[], cc: MailAddress[], subject: string, bodyText: string, bodyHtml: string | null, attachments?: ComposeAttachment[]) => Promise<void>;
+  sendMail: (account: MailAccount, from: MailAddress, to: MailAddress[], cc: MailAddress[], bcc: MailAddress[], subject: string, bodyText: string, bodyHtml: string | null, attachments?: ComposeAttachment[], draftId?: string | null) => Promise<void>;
+  /** 撤销尚未到点的发送：取消 SMTP 提交并把内容落回草稿箱。 */
+  undoSend: () => void;
+  /** 登记一条定时发送任务，返回落库后的任务（含 id 与状态）。 */
+  scheduleMail: (
+    accountId: string,
+    from: MailAddress,
+    to: MailAddress[],
+    cc: MailAddress[],
+    bcc: MailAddress[],
+    subject: string,
+    bodyText: string,
+    bodyHtml: string | null,
+    attachments: ComposeAttachment[],
+    scheduledAt: string
+  ) => Promise<ScheduledMail>;
+  listScheduledMails: () => Promise<ScheduledMail[]>;
+  /** 取消待发送任务：只删本地记录，服务器上没有任何痕迹。 */
+  cancelScheduledMail: (id: string) => Promise<boolean>;
+  /** 失败任务重试：改回待发送，下一次轮询立即发送。 */
+  retryScheduledMail: (id: string) => Promise<boolean>;
   toggleRead: (messageId: string, isRead: boolean) => Promise<void>;
   toggleFlagged: (messageId: string, isFlagged: boolean) => Promise<void>;
+  snoozeMessage: (messageId: string, until: string | null) => Promise<void>;
   deleteMessage: (messageId: string) => Promise<void>;
   searchMessages: (accountId: string | null, query: string) => Promise<void>;
   clearSearch: () => void;
@@ -298,7 +444,7 @@ interface MailState {
   clearThread: () => void;
   saveAttachment: (account: MailAccount, folderName: string, uid: number, filename: string) => Promise<void>;
   openAttachment: (account: MailAccount, folderName: string, uid: number, filename: string) => Promise<void>;
-  saveDraft: (accountId: string, subject: string, sender: string, recipients: string, bodyText: string | null, bodyHtml: string | null, draftId?: string | null) => Promise<string>;
+  saveDraft: (accountId: string, subject: string, sender: string, recipients: string, bcc: string, bodyText: string | null, bodyHtml: string | null, draftId?: string | null, silent?: boolean) => Promise<string>;
   deleteDraft: (draftId: string) => Promise<void>;
   updateAccount: (account: MailAccount) => Promise<void>;
   startAutoSync: (intervalMs?: number) => void;
@@ -330,8 +476,62 @@ interface MailState {
   listRules: (accountId: string) => Promise<MailRule[]>;
   loadContacts: (accountId?: string | null) => Promise<Contact[]>;
   deleteRule: (ruleId: string) => Promise<void>;
+  /** 读全部写信模板，失败返回空列表（没有模板只是少了快捷入口）。 */
+  loadTemplates: () => Promise<MailTemplate[]>;
+  /** 保存模板，返回是否成功；失败时已弹 Toast，调用方可据此决定是否清空输入。 */
+  saveTemplate: (template: MailTemplate) => Promise<boolean>;
+  deleteTemplate: (templateId: string) => Promise<void>;
+  /** 读全部标签到 `labels`；失败只弹提示，不影响邮件浏览。 */
+  loadLabels: () => Promise<void>;
+  /** 新建或重命名标签，返回是否成功。 */
+  saveLabel: (label: MailLabel) => Promise<boolean>;
+  /** 删除标签（连带清掉所有邮件上的关联）。 */
+  deleteLabel: (labelId: string) => Promise<void>;
+  /** 给单封邮件打上或摘掉某个标签。 */
+  setMessageLabel: (messageId: string, labelId: string, assigned: boolean) => Promise<void>;
+  /** 批量打标签/摘标签，作用于当前勾选的邮件。 */
+  batchSetMessageLabel: (labelId: string, assigned: boolean) => Promise<void>;
+  /**
+   * 切换到标签视图；传 null 退出标签视图（只清状态，由调用方选择落回哪个账户/文件夹）。
+   * 标签是跨账户的，进入时清空账户与文件夹选择；`silent` 用于后台轮询刷新，
+   * 不切 loading 态也不清勾选，避免列表闪动与多选被清空。
+   */
+  selectLabel: (labelId: string | null, silent?: boolean) => Promise<void>;
+  /** 读全部虚拟文件夹到 `virtualFolders`；失败只弹提示，不影响邮件浏览。 */
+  loadVirtualFolders: () => Promise<void>;
+  /** 新建或修改虚拟文件夹，返回是否成功。 */
+  saveVirtualFolder: (folder: VirtualFolder) => Promise<boolean>;
+  /** 删除虚拟文件夹；正在浏览它时退出该视图。 */
+  deleteVirtualFolder: (folderId: string) => Promise<void>;
+  /**
+   * 切换到虚拟文件夹视图；传 null 退出。虚拟文件夹是跨账户的，进入时清空
+   * 账户 / 文件夹 / 统一收件箱 / 标签四类状态；`silent` 用于后台轮询刷新。
+   */
+  selectVirtualFolder: (folderId: string | null, silent?: boolean) => Promise<void>;
+  /** 读全部发件人级远程图片记忆；失败只弹提示，不影响邮件浏览。 */
+  loadRemoteImageSenders: () => Promise<void>;
+  /** 写入某个发件人的图片策略（allow / block），返回是否成功。 */
+  setRemoteImageSender: (address: string, policy: RemoteImageSenderPolicy) => Promise<boolean>;
+  /** 删除某个发件人的记忆，回到「跟随全局」。 */
+  clearRemoteImageSender: (address: string) => Promise<void>;
   saveFolderMapping: (accountId: string, mapping: FolderMapping) => Promise<void>;
   getFolderMapping: (accountId: string) => Promise<FolderMapping>;
+}
+
+/**
+ * 定时时间用本地时区展示：后端存的是 UTC ISO 串，直接展示会让用户看到
+ * 与本地时钟差几小时的时间，误以为任务排错了。
+ */
+export function formatScheduledTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(i18n.language || undefined, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export const useMailStore = create<MailState>((set, get) => {
@@ -446,10 +646,70 @@ export const useMailStore = create<MailState>((set, get) => {
   };
 
   /**
+   * 发送同样采用「延迟提交」：点发送后先登记，撤销窗口内不碰 SMTP，
+   * 窗口结束才真正发出。SMTP 没有撤回机制，延迟是唯一可行的撤销手段。
+   */
+  const UNDO_SEND_WINDOW_MS = 5000;
+  interface PendingSend {
+    timer: ReturnType<typeof setTimeout>;
+    toastId: string;
+    commit: () => Promise<void>;
+    /** 撤销时把内容落回草稿，避免用户刚写的内容随窗口关闭一起丢失。 */
+    undo: () => Promise<void>;
+  }
+  let pendingSend: PendingSend | null = null;
+
+  /** 立即提交上一次尚未到点的发送，避免连续发送时前一批被撤销登记覆盖。 */
+  const commitPendingSend = () => {
+    if (!pendingSend) return;
+    const batch = pendingSend;
+    pendingSend = null;
+    clearTimeout(batch.timer);
+    get().dismissToast(batch.toastId);
+    void batch.commit();
+  };
+
+  /** 草稿落库的唯一入口，saveDraft 与撤销发送共用，避免两处各写一份 invoke 参数。 */
+  const invokeSaveDraft = (
+    accountId: string,
+    subject: string,
+    sender: string,
+    recipients: string,
+    bcc: string,
+    bodyText: string | null,
+    bodyHtml: string | null,
+    draftId?: string | null
+  ) =>
+    invoke<string>("save_draft", {
+      accountId,
+      subject,
+      sender,
+      recipients,
+      bcc,
+      bodyText,
+      bodyHtml,
+      draftId: draftId ?? null,
+    });
+
+  /**
    * 单账户最多同时挂几条 IDLE 连接，与后端 `IDLE_MAX_FOLDERS_PER_ACCOUNT` 保持一致。
    * 服务器对同账户并发连接有上限，全文件夹都挂会被限流或互踢。
    */
   const IDLE_MAX_FOLDERS = 4;
+  /**
+   * 标签视图一次最多取多少封邮件。
+   *
+   * 标签查询是跨账户全库扫描，不做分页续拉（用户点标签是想「看看这类邮件」），
+   * 上限取大一些，避免常用标签的旧邮件被截掉。
+   */
+  const LABEL_VIEW_LIMIT = 200;
+  /**
+   * 虚拟文件夹视图一次最多取多少封邮件。
+   *
+   * 与标签视图同一口径：条件查询是跨账户全库扫描，不做分页续拉，
+   * 用户点智能文件夹是想「快速扫一眼符合条件的邮件」。
+   */
+  const VIRTUAL_FOLDER_VIEW_LIMIT = 200;
   /** 收件箱优先，其次草稿/垃圾箱，再到其它特殊文件夹，最后是自定义文件夹。 */
   const idleFolderWeight = (folder: MailFolder): number => {
     if (folder.special_use === "Inbox") return 0;
@@ -473,6 +733,16 @@ export const useMailStore = create<MailState>((set, get) => {
     }
   };
 
+  /**
+   * 虚拟文件夹按条件实时求值：改变已读 / 星标 / 标签的操作可能让列表里的邮件
+   * 不再满足条件（例如在「只看未读」视图里把邮件标为已读）。操作后静默重查一次，
+   * 让视图立即自洽，而不是等下一轮轮询才消失。
+   */
+  const refreshVirtualFolderIfActive = () => {
+    const folderId = get().selectedVirtualFolderId;
+    if (folderId) void get().selectVirtualFolder(folderId, true);
+  };
+
   return {
   accounts: [],
   folders: [],
@@ -481,6 +751,11 @@ export const useMailStore = create<MailState>((set, get) => {
   selectedFolder: null,
   selectedMail: null,
   isUnifiedInbox: false,
+  labels: [],
+  selectedLabelId: null,
+  virtualFolders: [],
+  remoteImageSenders: [],
+  selectedVirtualFolderId: null,
   loading: false,
   syncing: false,
   sending: false,
@@ -508,10 +783,10 @@ export const useMailStore = create<MailState>((set, get) => {
     }
   },
 
-  setSelectedAccount: (id) => set({ selectedAccountId: id, selectedFolder: null, selectedMail: null, folders: [], messages: [], searchQuery: "", isUnifiedInbox: false, hasMoreMessages: false, hasMoreOnServer: false }),
-  setSelectedFolder: (name) => set({ selectedFolder: name, selectedMail: null, messages: [], searchQuery: "", isUnifiedInbox: false, hasMoreMessages: false, hasMoreOnServer: false }),
+  setSelectedAccount: (id) => set({ selectedAccountId: id, selectedFolder: null, selectedMail: null, folders: [], messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
+  setSelectedFolder: (name) => set({ selectedFolder: name, selectedMail: null, messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
   setSelectedMail: (mail) => set({ selectedMail: mail }),
-  setUnifiedInbox: (enabled) => set({ isUnifiedInbox: enabled, selectedAccountId: null, selectedFolder: null, selectedMail: null, messages: [], searchQuery: "", hasMoreMessages: false, hasMoreOnServer: false }),
+  setUnifiedInbox: (enabled) => set({ isUnifiedInbox: enabled, selectedAccountId: null, selectedFolder: null, selectedMail: null, messages: [], searchQuery: "", selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
 
   loadUnifiedInbox: async (silent = false, extraByAccount = {}) => {
     if (!silent) set({ loading: true, error: null });
@@ -552,6 +827,10 @@ export const useMailStore = create<MailState>((set, get) => {
     try {
       const accounts = await invoke<MailAccount[]>("list_accounts_from_db");
       set({ accounts, loading: false });
+      // 标签与虚拟文件夹都是全局数据，与账户无关；启动时读一次即可
+      void get().loadLabels();
+      void get().loadVirtualFolders();
+      void get().loadRemoteImageSenders();
       // 启动后即为每个账户的重点文件夹挂上 IDLE，不必等用户点开账户
       for (const account of accounts) {
         void invoke<MailFolder[]>("list_folders_from_db", { accountId: account.id })
@@ -629,19 +908,29 @@ export const useMailStore = create<MailState>((set, get) => {
       // 后端已删掉该账户的邮件/文件夹/规则，前端必须同步清空，否则会继续展示已不存在的邮件
       set((state) => {
         const removedSelected = state.selectedAccountId === accountId;
+        // 后端已删掉限定该账户的虚拟文件夹，跨账户视图保留；前端状态同步跟上
+        const keptVirtualFolders = state.virtualFolders.filter((f) => f.account_id !== accountId);
+        const viewingRemovedFolder =
+          state.selectedVirtualFolderId !== null &&
+          !keptVirtualFolders.some((f) => f.id === state.selectedVirtualFolderId);
         return {
           accounts: state.accounts.filter((a) => a.id !== accountId),
           selectedAccountId: removedSelected ? null : state.selectedAccountId,
           folders: removedSelected ? [] : state.folders,
-          messages: removedSelected ? [] : state.messages,
-          selectedMail: removedSelected ? null : state.selectedMail,
+          messages: viewingRemovedFolder ? [] : removedSelected ? [] : state.messages,
+          selectedMail: viewingRemovedFolder ? null : removedSelected ? null : state.selectedMail,
           selectedFolder: removedSelected ? null : state.selectedFolder,
           isUnifiedInbox: removedSelected ? false : state.isUnifiedInbox,
           selectedIds: removedSelected ? new Set<string>() : state.selectedIds,
+          virtualFolders: keptVirtualFolders,
+          selectedVirtualFolderId: viewingRemovedFolder ? null : state.selectedVirtualFolderId,
         };
       });
       useSettingsStore.getState().removeSignature(accountId);
       void get().refreshAllUnreadCounts();
+      // 跨账户虚拟文件夹不会随账户删除而消失，但它里面的邮件已被后端清空，
+      // 不重查的话列表会继续挂着已不存在账户的邮件，直到下一轮轮询
+      refreshVirtualFolderIfActive();
       get().showToast(i18n.t("toast.accountDeleted"), "success");
     } catch (e) {
       set({ error: String(e) });
@@ -753,6 +1042,11 @@ export const useMailStore = create<MailState>((set, get) => {
     const latest = get();
     if (latest.isUnifiedInbox) {
       void latest.loadUnifiedInbox();
+    } else if (latest.selectedLabelId) {
+      void latest.selectLabel(latest.selectedLabelId, true);
+    } else if (latest.selectedVirtualFolderId) {
+      // 虚拟文件夹按条件实时求值，同步后必须重查，否则新邮件不会出现在视图里
+      void latest.selectVirtualFolder(latest.selectedVirtualFolderId, true);
     } else if (latest.selectedAccountId && latest.selectedFolder) {
       const account = latest.accounts.find((a) => a.id === latest.selectedAccountId);
       if (account) void latest.loadMessages(account.id, latest.selectedFolder);
@@ -801,16 +1095,32 @@ export const useMailStore = create<MailState>((set, get) => {
         void state.recomputeUnifiedUnread();
       }
       if (result.new_saved > 0) {
+        const policy = currentNotificationPolicy();
+        // `folders` 只装当前账户的文件夹：后台同步其他账户时同名文件夹会撞名，
+        // 显示名与 special_use 都可能取错，必须按账户补查一次
+        const isCurrentAccount = get().selectedAccountId === account.id;
+        let folder = isCurrentAccount
+          ? get().folders.find((f) => f.name === folderName)
+          : undefined;
+        if (!folder) {
+          const list =
+            (await invoke<MailFolder[]>("list_folders_from_db", {
+              accountId: account.id,
+            }).catch(() => [] as MailFolder[])) ?? [];
+          folder = list.find((f) => f.name === folderName);
+        }
         // 文案里只放本地化显示名：IMAP 原始文件夹名是 Modified UTF-7，直接拼进去会中英混编、乱码
-        const folderLabel = get().folders.find((f) => f.name === folderName)?.display_name;
-        const body = folderLabel
-          ? i18n.t("toast.newMailInFolder", { folder: folderLabel, count: result.new_saved })
+        const body = folder?.display_name
+          ? i18n.t("toast.newMailInFolder", { folder: folder.display_name, count: result.new_saved })
           : i18n.t("toast.newMail", { count: result.new_saved });
+        // 应用内 toast 不受通知策略影响：静音只针对系统通知，用户切到该账户仍要看到提示
         get().showToast(body, "success");
-        try {
-          // 走自建命令而不是插件：插件在 dev 模式下不设 AUMID，Windows 会把通知归到 PowerShell
-          await invoke("show_new_mail_notification", { title: i18n.t("app.name"), body });
-        } catch {}
+        if (shouldNotifyNewMail(policy, account.id, folder?.special_use)) {
+          try {
+            // 走自建命令而不是插件：插件在 dev 模式下不设 AUMID，Windows 会把通知归到 PowerShell
+            await invoke("show_new_mail_notification", { title: i18n.t("app.name"), body });
+          } catch {}
+        }
       }
       return result;
     } catch (e) {
@@ -854,9 +1164,13 @@ export const useMailStore = create<MailState>((set, get) => {
         // 否则列表里突然多出一批未读邮件，用户完全不知道它们是什么时候进来的
         const body = i18n.t("toast.loadedOlder", { count: result.new_saved });
         get().showToast(body, "success");
-        try {
-          await invoke("show_new_mail_notification", { title: i18n.t("app.name"), body });
-        } catch {}
+        // 加载更早只发生在当前选中文件夹上，folders 里一定能查到 special_use
+        const folder = get().folders.find((f) => f.name === folderName);
+        if (shouldNotifyNewMail(currentNotificationPolicy(), account.id, folder?.special_use)) {
+          try {
+            await invoke("show_new_mail_notification", { title: i18n.t("app.name"), body });
+          } catch {}
+        }
       }
     } catch (e) {
       set({ loadingOlder: false });
@@ -902,16 +1216,114 @@ export const useMailStore = create<MailState>((set, get) => {
     return msg;
   },
 
-  sendMail: async (account, from, to, cc, subject, bodyText, bodyHtml, attachments) => {
-    set({ sending: true, error: null });
+  sendMail: async (account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments, draftId) => {
+    set({ error: null });
+    // 连续发送时前一批立即提交，撤销只作用于最后一封
+    commitPendingSend();
+
+    const accountId = account.id;
+    const sender = JSON.stringify([from]);
+    const recipients = JSON.stringify(to);
+    const bccJson = JSON.stringify(bcc);
+    const attachmentList = attachments || [];
+
+    const commit = async () => {
+      try {
+        await invoke("send_mail", { account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments: attachmentList });
+        // 真正发出后原草稿已经没有意义，删掉避免草稿箱里留一条「已发送」的残稿
+        if (draftId) {
+          void get().deleteDraft(draftId).catch(() => {});
+        }
+        get().showToast(i18n.t("toast.mailSent"), "success");
+      } catch (e) {
+        set({ error: String(e) });
+        // 延迟发送期间写信窗口已关闭，失败必须把内容落回草稿，否则用户无从找回
+        try {
+          await invokeSaveDraft(accountId, subject, sender, recipients, bccJson, bodyText, bodyHtml, draftId);
+          get().showToast(i18n.t("toast.sendFailedSavedDraft", { error: String(e) }), "error");
+        } catch {
+          get().showToast(i18n.t("toast.sendFailed", { error: String(e) }), "error");
+        }
+      }
+    };
+
+    const undo = async () => {
+      try {
+        await invokeSaveDraft(accountId, subject, sender, recipients, bccJson, bodyText, bodyHtml, draftId);
+        get().showToast(i18n.t("toast.sendUndone"), "success");
+      } catch {
+        get().showToast(i18n.t("toast.sendUndoneFailed"), "error");
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (pendingSend?.timer === timer) pendingSend = null;
+      void commit();
+    }, UNDO_SEND_WINDOW_MS);
+    const toastId = get().showToast(
+      i18n.t("toast.sendPending", { seconds: UNDO_SEND_WINDOW_MS / 1000 }),
+      "info",
+      { label: i18n.t("toast.undo"), onClick: () => get().undoSend() },
+      UNDO_SEND_WINDOW_MS + 500
+    );
+    pendingSend = { timer, toastId, commit, undo };
+  },
+
+  undoSend: () => {
+    const pending = pendingSend;
+    if (!pending) return;
+    pendingSend = null;
+    clearTimeout(pending.timer);
+    get().dismissToast(pending.toastId);
+    void pending.undo();
+  },
+
+  scheduleMail: async (accountId, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments, scheduledAt) => {
+    // 定时发送不经过撤销发送的 5 秒延迟，直接落库；失败直接抛给写信窗口展示
+    const created = await invoke<ScheduledMail>("schedule_mail", {
+      accountId,
+      from,
+      to,
+      cc,
+      bcc,
+      subject,
+      bodyText,
+      bodyHtml,
+      attachments,
+      scheduledAt,
+    });
+    get().showToast(i18n.t("toast.mailScheduled", { time: formatScheduledTime(created.scheduled_at) }), "success");
+    return created;
+  },
+
+  listScheduledMails: async () => {
     try {
-      await invoke("send_mail", { account, from, to, cc, subject, bodyText, bodyHtml, attachments: attachments || [] });
-      set({ sending: false });
-      get().showToast(i18n.t("toast.mailSent"), "success");
+      return await invoke<ScheduledMail[]>("list_scheduled_mails");
     } catch (e) {
-      set({ sending: false, error: String(e) });
-      get().showToast(i18n.t("toast.sendFailed", { error: String(e) }), "error");
-      throw e;
+      get().showToast(i18n.t("toast.scheduledListFailed", { error: String(e) }), "error");
+      return [];
+    }
+  },
+
+  cancelScheduledMail: async (id) => {
+    try {
+      await invoke("cancel_scheduled_mail", { id });
+      get().showToast(i18n.t("toast.scheduledCancelled"), "success");
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.scheduledCancelFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  retryScheduledMail: async (id) => {
+    try {
+      await invoke("retry_scheduled_mail", { id });
+      get().showToast(i18n.t("toast.scheduledRetried"), "success");
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.scheduledRetryFailed", { error: String(e) }), "error");
+      return false;
     }
   },
 
@@ -926,6 +1338,7 @@ export const useMailStore = create<MailState>((set, get) => {
       messages: s.messages.map((m) => m.id === messageId ? { ...m, is_read: isRead } : m),
       selectedMail: s.selectedMail?.id === messageId ? { ...s.selectedMail, is_read: isRead } : s.selectedMail,
     }));
+    refreshVirtualFolderIfActive();
   },
 
   toggleFlagged: async (messageId, isFlagged) => {
@@ -936,6 +1349,20 @@ export const useMailStore = create<MailState>((set, get) => {
     set((s) => ({
       messages: s.messages.map((m) => m.id === messageId ? { ...m, is_flagged: isFlagged } : m),
       selectedMail: s.selectedMail?.id === messageId ? { ...s.selectedMail, is_flagged: isFlagged } : s.selectedMail,
+    }));
+    refreshVirtualFolderIfActive();
+  },
+
+  /**
+   * 稍后提醒：只改本地视图状态，不碰服务器。
+   * 服务器没有 snooze 概念，隐藏与恢复都靠前端按 `snoozed_until` 过滤，
+   * 因此这里失败也不影响邮件的其他能力。
+   */
+  snoozeMessage: async (messageId, until) => {
+    await invoke("snooze_message", { messageId, until });
+    set((s) => ({
+      messages: s.messages.map((m) => m.id === messageId ? { ...m, snoozed_until: until } : m),
+      selectedMail: s.selectedMail?.id === messageId ? { ...s.selectedMail, snoozed_until: until } : s.selectedMail,
     }));
   },
 
@@ -1041,18 +1468,11 @@ export const useMailStore = create<MailState>((set, get) => {
     }
   },
 
-  saveDraft: async (accountId, subject, sender, recipients, bodyText, bodyHtml, draftId) => {
+  saveDraft: async (accountId, subject, sender, recipients, bcc, bodyText, bodyHtml, draftId, silent) => {
     try {
-      const id = await invoke<string>("save_draft", {
-        accountId,
-        subject,
-        sender,
-        recipients,
-        bodyText,
-        bodyHtml,
-        draftId: draftId ?? null,
-      });
-      get().showToast(i18n.t("toast.draftSaved"), "success");
+      const id = await invokeSaveDraft(accountId, subject, sender, recipients, bcc, bodyText, bodyHtml, draftId);
+      // 自动保存每 3 秒就可能落一次库，弹 toast 会盖住写信内容，所以静默模式下不提示
+      if (!silent) get().showToast(i18n.t("toast.draftSaved"), "success");
       return id;
     } catch (e) {
       set({ error: String(e) });
@@ -1124,6 +1544,12 @@ export const useMailStore = create<MailState>((set, get) => {
       const s2 = get();
       if (s2.isUnifiedInbox) {
         await get().loadUnifiedInbox(true, inboxNewSaved);
+      } else if (s2.selectedLabelId) {
+        // 标签视图也跟随轮询刷新，否则打完标签的邮件在列表里一直不出现
+        await get().selectLabel(s2.selectedLabelId, true);
+      } else if (s2.selectedVirtualFolderId) {
+        // 虚拟文件夹按条件实时求值，轮询后重查才能让新到的符合条件的邮件出现
+        await get().selectVirtualFolder(s2.selectedVirtualFolderId, true);
       } else if (s2.selectedAccountId && s2.selectedFolder) {
         const acc = s2.accounts.find((a) => a.id === s2.selectedAccountId);
         // 静默刷新：不切 loading 态，避免每次轮询列表被「加载中」整块替换造成闪动；
@@ -1266,6 +1692,9 @@ export const useMailStore = create<MailState>((set, get) => {
       }));
       await get().refreshUnreadCounts(account.id);
       void get().recomputeUnifiedUnread();
+      // 移动只改了文件夹：不限定收件箱的虚拟文件夹里，邮件换个文件夹仍然满足条件，
+      // 本地直接移出列表会让视图与条件脱节，必须按条件重查一次
+      refreshVirtualFolderIfActive();
       get().showToast(i18n.t("toast.movedTo", { folder: destFolder }), "success");
     } catch (e) {
       get().showToast(i18n.t("toast.moveFailed", { error: String(e) }), "error");
@@ -1306,6 +1735,7 @@ export const useMailStore = create<MailState>((set, get) => {
       await get().refreshUnreadCounts(accountId);
     }
     void get().recomputeUnifiedUnread();
+    refreshVirtualFolderIfActive();
     if (failed > 0) {
       get().showToast(i18n.t("toast.batchPartialFailed", { count: failed }), "error");
     } else {
@@ -1351,6 +1781,7 @@ export const useMailStore = create<MailState>((set, get) => {
         : s.selectedMail,
       selectedIds: new Set<string>(),
     }));
+    refreshVirtualFolderIfActive();
     if (failed > 0) {
       get().showToast(i18n.t("toast.batchPartialFailed", { count: failed }), "error");
     } else {
@@ -1416,6 +1847,8 @@ export const useMailStore = create<MailState>((set, get) => {
       await get().refreshUnreadCounts(accountId);
     }
     void get().recomputeUnifiedUnread();
+    // 批量移动同样只改文件夹，非「仅收件箱」的虚拟文件夹需要按条件重查
+    refreshVirtualFolderIfActive();
     if (failed > 0) {
       get().showToast(i18n.t("toast.batchPartialFailed", { count: failed }), "error");
     } else {
@@ -1457,6 +1890,327 @@ export const useMailStore = create<MailState>((set, get) => {
       await invoke("delete_rule", { ruleId });
     } catch (e) {
       get().showToast(i18n.t("toast.ruleDeleteFailed", { error: String(e) }), "error");
+    }
+  },
+
+  loadTemplates: async () => {
+    try {
+      return await invoke<MailTemplate[]>("list_templates");
+    } catch (e) {
+      get().showToast(i18n.t("toast.templateLoadFailed", { error: String(e) }), "error");
+      return [];
+    }
+  },
+
+  saveTemplate: async (template) => {
+    try {
+      await invoke("save_template", { template });
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.templateSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  deleteTemplate: async (templateId) => {
+    try {
+      await invoke("delete_template", { templateId });
+    } catch (e) {
+      get().showToast(i18n.t("toast.templateDeleteFailed", { error: String(e) }), "error");
+    }
+  },
+
+  loadLabels: async () => {
+    try {
+      const labels = await invoke<MailLabel[]>("list_labels");
+      set({ labels });
+    } catch (e) {
+      get().showToast(i18n.t("toast.labelLoadFailed", { error: String(e) }), "error");
+    }
+  },
+
+  saveLabel: async (label) => {
+    try {
+      await invoke("save_label", { label });
+      await get().loadLabels();
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.labelSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  deleteLabel: async (labelId) => {
+    try {
+      await invoke("delete_label", { labelId });
+    } catch (e) {
+      get().showToast(i18n.t("toast.labelDeleteFailed", { error: String(e) }), "error");
+      return;
+    }
+    set((s) => {
+      const viewingDeletedLabel = s.selectedLabelId === labelId;
+      const strip = (m: MailMessage): MailMessage =>
+        m.labels.includes(labelId)
+          ? { ...m, labels: m.labels.filter((id) => id !== labelId) }
+          : m;
+      return {
+        labels: s.labels.filter((l) => l.id !== labelId),
+        // 后端已把引用该标签的虚拟文件夹的 label_id 置空，前端状态同步跟上，
+        // 否则侧边栏提示与编辑面板仍显示已删标签
+        virtualFolders: s.virtualFolders.map((f) =>
+          f.label_id === labelId ? { ...f, label_id: null } : f
+        ),
+        // 正在浏览被删标签时列表已失去意义，直接退出标签视图
+        messages: viewingDeletedLabel ? [] : s.messages.map(strip),
+        selectedMail: viewingDeletedLabel ? null : s.selectedMail ? strip(s.selectedMail) : null,
+        selectedLabelId: viewingDeletedLabel ? null : s.selectedLabelId,
+      };
+    });
+    // 若正停留在依赖该标签的虚拟文件夹，条件已变，需要重查
+    refreshVirtualFolderIfActive();
+  },
+
+  setMessageLabel: async (messageId, labelId, assigned) => {
+    try {
+      await invoke("set_message_label", { messageId, labelId, assigned });
+    } catch (e) {
+      get().showToast(i18n.t("toast.labelAssignFailed", { error: String(e) }), "error");
+      return;
+    }
+    const apply = (m: MailMessage): MailMessage => {
+      const has = m.labels.includes(labelId);
+      if (assigned && !has) return { ...m, labels: [...m.labels, labelId] };
+      if (!assigned && has) return { ...m, labels: m.labels.filter((id) => id !== labelId) };
+      return m;
+    };
+    set((s) => ({
+      messages: s.messages.map((m) => (m.id === messageId ? apply(m) : m)),
+      selectedMail: s.selectedMail?.id === messageId ? apply(s.selectedMail) : s.selectedMail,
+    }));
+    // 正在看这个标签的列表时摘掉标签，这封邮件已不满足筛选条件，必须从列表移出
+    const state = get();
+    if (state.selectedLabelId === labelId && !assigned) {
+      set({
+        messages: state.messages.filter((m) => m.id !== messageId),
+        selectedMail: state.selectedMail?.id === messageId ? null : state.selectedMail,
+      });
+    }
+    // 虚拟文件夹可能以「标签」为条件，摘掉标签后同样需要重查
+    refreshVirtualFolderIfActive();
+  },
+
+  batchSetMessageLabel: async (labelId, assigned) => {
+    const ids = get().selectedIds;
+    if (ids.size === 0) return;
+    let failed = 0;
+    for (const messageId of ids) {
+      try {
+        await invoke("set_message_label", { messageId, labelId, assigned });
+      } catch {
+        failed += 1;
+      }
+    }
+    const apply = (m: MailMessage): MailMessage => {
+      const has = m.labels.includes(labelId);
+      if (assigned && !has) return { ...m, labels: [...m.labels, labelId] };
+      if (!assigned && has) return { ...m, labels: m.labels.filter((id) => id !== labelId) };
+      return m;
+    };
+    set((s) => ({
+      messages: s.messages.map((m) => (ids.has(m.id) ? apply(m) : m)),
+      selectedMail: s.selectedMail && ids.has(s.selectedMail.id) ? apply(s.selectedMail) : s.selectedMail,
+      selectedIds: new Set<string>(),
+    }));
+    const state = get();
+    if (state.selectedLabelId === labelId && !assigned) {
+      set({
+        messages: state.messages.filter((m) => !ids.has(m.id)),
+        selectedMail: state.selectedMail && ids.has(state.selectedMail.id) ? null : state.selectedMail,
+      });
+    }
+    // 虚拟文件夹可能以「标签」为条件，批量摘标签后同样需要重查
+    refreshVirtualFolderIfActive();
+    if (failed > 0) {
+      get().showToast(i18n.t("toast.batchPartialFailed", { count: failed }), "error");
+    } else {
+      get().showToast(i18n.t("toast.batchDone", { count: ids.size }), "success");
+    }
+  },
+
+  selectLabel: async (labelId, silent = false) => {
+    if (!labelId) {
+      set({ selectedLabelId: null });
+      return;
+    }
+    // 标签视图是跨账户的，与账户/文件夹/统一收件箱/虚拟文件夹四者互斥
+    set((s) => ({
+      selectedLabelId: labelId,
+      selectedAccountId: null,
+      selectedFolder: null,
+      isUnifiedInbox: false,
+      selectedVirtualFolderId: null,
+      selectedMail: silent ? s.selectedMail : null,
+      messages: silent ? s.messages : [],
+      searchQuery: silent ? s.searchQuery : "",
+      selectedIds: silent ? s.selectedIds : new Set<string>(),
+      hasMoreMessages: false,
+      hasMoreOnServer: false,
+      loading: silent ? s.loading : true,
+      error: null,
+    }));
+    try {
+      const messages = await invoke<MailMessage[]>("list_messages_by_label", {
+        labelId,
+        limit: LABEL_VIEW_LIMIT,
+      });
+      // 连续快速切换标签时，先发的请求可能后到；只接受当前标签的结果
+      if (get().selectedLabelId === labelId) {
+        set((s) => ({
+          messages,
+          loading: false,
+          // 静默刷新保留仍存在的勾选，避免轮询一来用户的多选就被清空
+          selectedIds: silent
+            ? new Set([...s.selectedIds].filter((id) => messages.some((m) => m.id === id)))
+            : s.selectedIds,
+          selectedMail:
+            silent && s.selectedMail
+              ? messages.find((m) => m.id === s.selectedMail!.id) ?? s.selectedMail
+              : s.selectedMail,
+        }));
+      }
+    } catch (e) {
+      if (get().selectedLabelId === labelId) {
+        set({ loading: false, error: String(e) });
+      }
+    }
+  },
+
+  loadVirtualFolders: async () => {
+    try {
+      const virtualFolders = await invoke<VirtualFolder[]>("list_virtual_folders");
+      set({ virtualFolders });
+    } catch (e) {
+      get().showToast(i18n.t("toast.virtualFolderLoadFailed", { error: String(e) }), "error");
+    }
+  },
+
+  loadRemoteImageSenders: async () => {
+    try {
+      const remoteImageSenders = await invoke<RemoteImageSender[]>("list_remote_image_senders");
+      set({ remoteImageSenders });
+    } catch (e) {
+      get().showToast(i18n.t("toast.remoteImageLoadFailed", { error: String(e) }), "error");
+    }
+  },
+
+  setRemoteImageSender: async (address, policy) => {
+    try {
+      await invoke("set_remote_image_sender", { address, policy });
+    } catch (e) {
+      get().showToast(i18n.t("toast.remoteImageSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+    // 后端会统一小写去空白，本地也按同样规则归一化，避免同一发件人出现两条记忆
+    const key = address.trim().toLowerCase();
+    set((s) => ({
+      remoteImageSenders: [
+        ...s.remoteImageSenders.filter((item) => item.address !== key),
+        { address: key, policy },
+      ],
+    }));
+    return true;
+  },
+
+  clearRemoteImageSender: async (address) => {
+    try {
+      await invoke("clear_remote_image_sender", { address });
+    } catch (e) {
+      get().showToast(i18n.t("toast.remoteImageSaveFailed", { error: String(e) }), "error");
+      return;
+    }
+    const key = address.trim().toLowerCase();
+    set((s) => ({
+      remoteImageSenders: s.remoteImageSenders.filter((item) => item.address !== key),
+    }));
+  },
+
+  saveVirtualFolder: async (folder) => {
+    try {
+      await invoke("save_virtual_folder", { folder });
+      await get().loadVirtualFolders();
+      // 正在浏览的视图条件被改了，列表还是旧条件下的结果，需要按新条件重查
+      if (get().selectedVirtualFolderId === folder.id) refreshVirtualFolderIfActive();
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.virtualFolderSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  deleteVirtualFolder: async (folderId) => {
+    try {
+      await invoke("delete_virtual_folder", { folderId });
+    } catch (e) {
+      get().showToast(i18n.t("toast.virtualFolderDeleteFailed", { error: String(e) }), "error");
+      return;
+    }
+    set((s) => {
+      const viewingDeletedFolder = s.selectedVirtualFolderId === folderId;
+      return {
+        virtualFolders: s.virtualFolders.filter((f) => f.id !== folderId),
+        // 正在浏览被删的视图时列表已失去意义，直接退出该视图
+        messages: viewingDeletedFolder ? [] : s.messages,
+        selectedMail: viewingDeletedFolder ? null : s.selectedMail,
+        selectedVirtualFolderId: viewingDeletedFolder ? null : s.selectedVirtualFolderId,
+      };
+    });
+  },
+
+  selectVirtualFolder: async (folderId, silent = false) => {
+    if (!folderId) {
+      set({ selectedVirtualFolderId: null });
+      return;
+    }
+    // 虚拟文件夹是跨账户聚合视图，与账户/文件夹/统一收件箱/标签四者互斥
+    set((s) => ({
+      selectedVirtualFolderId: folderId,
+      selectedAccountId: null,
+      selectedFolder: null,
+      isUnifiedInbox: false,
+      selectedLabelId: null,
+      selectedMail: silent ? s.selectedMail : null,
+      messages: silent ? s.messages : [],
+      searchQuery: silent ? s.searchQuery : "",
+      selectedIds: silent ? s.selectedIds : new Set<string>(),
+      hasMoreMessages: false,
+      hasMoreOnServer: false,
+      loading: silent ? s.loading : true,
+      error: null,
+    }));
+    try {
+      const messages = await invoke<MailMessage[]>("list_messages_by_virtual_folder", {
+        folderId,
+        limit: VIRTUAL_FOLDER_VIEW_LIMIT,
+      });
+      // 连续快速切换视图时，先发的请求可能后到；只接受当前视图的结果
+      if (get().selectedVirtualFolderId === folderId) {
+        set((s) => ({
+          messages,
+          loading: false,
+          // 静默刷新保留仍存在的勾选，避免轮询一来用户的多选就被清空
+          selectedIds: silent
+            ? new Set([...s.selectedIds].filter((id) => messages.some((m) => m.id === id)))
+            : s.selectedIds,
+          selectedMail:
+            silent && s.selectedMail
+              ? messages.find((m) => m.id === s.selectedMail!.id) ?? s.selectedMail
+              : s.selectedMail,
+        }));
+      }
+    } catch (e) {
+      if (get().selectedVirtualFolderId === folderId) {
+        set({ loading: false, error: String(e) });
+      }
     }
   },
 

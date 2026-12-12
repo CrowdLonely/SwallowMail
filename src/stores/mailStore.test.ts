@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
-import { useMailStore, sortFolders, buildFolderTree, flattenFolderTree, MailAccount, MailFolder, MailMessage } from "./mailStore";
+import { useMailStore, sortFolders, buildFolderTree, flattenFolderTree, MailAccount, MailFolder, MailMessage, MailLabel } from "./mailStore";
+import { useSettingsStore } from "./settingsStore";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -35,6 +36,7 @@ function message(id: string, accountId: string, date: string, subject: string): 
     from: [{ name: null, address: "sender@example.com" }],
     to: [{ name: null, address: "me@example.com" }],
     cc: [],
+    bcc: [],
     date,
     is_read: false,
     is_flagged: false,
@@ -43,6 +45,8 @@ function message(id: string, accountId: string, date: string, subject: string): 
     body_text: null,
     body_html: null,
     attachments: [],
+    snoozed_until: null,
+    labels: [],
   };
 }
 
@@ -72,6 +76,11 @@ beforeEach(() => {
     selectedFolder: null,
     selectedMail: null,
     isUnifiedInbox: false,
+    labels: [],
+    selectedLabelId: null,
+    virtualFolders: [],
+    remoteImageSenders: [],
+    selectedVirtualFolderId: null,
     loading: false,
     syncing: false,
     sending: false,
@@ -90,6 +99,12 @@ beforeEach(() => {
     totalUnread: 0,
     selectedIds: new Set<string>(),
   });
+});
+
+// 用例中途断言失败会跳过自身的 useRealTimers，若不在这里兜底，
+// 后续用例会继续跑在假时钟上并因超时连锁失败
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("统一收件箱", () => {
@@ -169,6 +184,489 @@ describe("统一收件箱", () => {
 
     const toggleCall = invokeMock.mock.calls.find(([command]) => command === "toggle_message_flagged");
     expect((toggleCall?.[1] as { account: MailAccount }).account.id).toBe(accountB.id);
+  });
+});
+
+describe("稍后提醒", () => {
+  it("设置提醒后调用后端命令并同步本地列表状态", async () => {
+    const mail = message("m-snooze", accountA.id, "2026-10-20T10:00:00Z", "稍后提醒");
+    useMailStore.setState({ accounts: [accountA], messages: [mail], selectedMail: mail });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().snoozeMessage(mail.id, "2026-10-22T13:00:00.000Z");
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "snooze_message");
+    expect(call).toBeDefined();
+    // 参数必须是 camelCase，snake_case 会被 Tauri 反序列化成 null
+    expect(call?.[1]).toEqual({ messageId: mail.id, until: "2026-10-22T13:00:00.000Z" });
+    expect(useMailStore.getState().messages[0].snoozed_until).toBe("2026-10-22T13:00:00.000Z");
+    expect(useMailStore.getState().selectedMail?.snoozed_until).toBe("2026-10-22T13:00:00.000Z");
+  });
+
+  it("取消提醒时把 null 传给后端并清空本地状态", async () => {
+    const mail = message("m-snooze", accountA.id, "2026-10-20T10:00:00Z", "取消提醒");
+    useMailStore.setState({
+      accounts: [accountA],
+      messages: [{ ...mail, snoozed_until: "2026-10-22T13:00:00.000Z" }],
+      selectedMail: { ...mail, snoozed_until: "2026-10-22T13:00:00.000Z" },
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().snoozeMessage(mail.id, null);
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "snooze_message");
+    expect(call?.[1]).toEqual({ messageId: mail.id, until: null });
+    expect(useMailStore.getState().messages[0].snoozed_until).toBeNull();
+  });
+});
+
+describe("写信模板", () => {
+  const template = {
+    id: "t-1",
+    name: "报价回复",
+    subject: "关于报价",
+    body_text: "感谢咨询",
+    body_html: "",
+  };
+
+  it("读取模板返回后端结果", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_templates") return [template];
+      return undefined;
+    });
+
+    const list = await useMailStore.getState().loadTemplates();
+    expect(invokeMock).toHaveBeenCalledWith("list_templates");
+    expect(list).toEqual([template]);
+  });
+
+  it("保存模板把完整对象传给后端并返回成功", async () => {
+    invokeMock.mockImplementation(async () => undefined);
+
+    const ok = await useMailStore.getState().saveTemplate(template);
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "save_template");
+    expect(call?.[1]).toEqual({ template });
+    expect(ok).toBe(true);
+  });
+
+  it("保存失败时返回 false 并提示，调用方据此保留输入", async () => {
+    useMailStore.setState({ toasts: [] });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "save_template") throw new Error("模板名称不能为空");
+      return undefined;
+    });
+
+    const ok = await useMailStore.getState().saveTemplate(template);
+
+    expect(ok).toBe(false);
+    const toasts = useMailStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].message).toContain("模板名称不能为空");
+  });
+
+  it("删除模板按 camelCase 传参", async () => {
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().deleteTemplate("t-1");
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "delete_template");
+    expect(call?.[1]).toEqual({ templateId: "t-1" });
+  });
+});
+
+describe("分类标签", () => {
+  const labelA: MailLabel = { id: "l-1", name: "工作", color: "#4a90d9" };
+  const labelB: MailLabel = { id: "l-2", name: "账单", color: "" };
+
+  it("读取标签后写入全局标签列表", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_labels") return [labelA, labelB];
+      return undefined;
+    });
+
+    await useMailStore.getState().loadLabels();
+
+    expect(invokeMock).toHaveBeenCalledWith("list_labels");
+    expect(useMailStore.getState().labels).toEqual([labelA, labelB]);
+  });
+
+  it("进入标签视图时清空账户/文件夹/统一收件箱并拉取该标签的邮件", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      selectedFolder: "INBOX",
+      isUnifiedInbox: true,
+      messages: [message("old", accountA.id, "2026-10-20T10:00:00Z", "旧邮件")],
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_messages_by_label") {
+        return [message("m-1", accountA.id, "2026-10-21T10:00:00Z", "带标签的邮件")];
+      }
+      return undefined;
+    });
+
+    await useMailStore.getState().selectLabel(labelA.id);
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "list_messages_by_label");
+    expect(call?.[1]).toEqual({ labelId: labelA.id, limit: 200 });
+    const state = useMailStore.getState();
+    expect(state.selectedLabelId).toBe(labelA.id);
+    expect(state.selectedAccountId).toBeNull();
+    expect(state.selectedFolder).toBeNull();
+    expect(state.isUnifiedInbox).toBe(false);
+    expect(state.messages.map((m) => m.id)).toEqual(["m-1"]);
+  });
+
+  it("迟到的标签查询结果不会覆盖后切换的标签", async () => {
+    const deferred: Array<(value: MailMessage[]) => void> = [];
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_messages_by_label") {
+        return await new Promise<MailMessage[]>((resolve) => deferred.push(resolve));
+      }
+      return undefined;
+    });
+
+    const first = useMailStore.getState().selectLabel(labelA.id);
+    const second = useMailStore.getState().selectLabel(labelB.id);
+    // 先切到 B，再让 A 的请求迟到返回：结果必须被丢弃
+    deferred[0]([message("a-1", accountA.id, "2026-10-20T10:00:00Z", "A")]);
+    deferred[1]([message("b-1", accountA.id, "2026-10-21T10:00:00Z", "B")]);
+    await Promise.all([first, second]);
+
+    const state = useMailStore.getState();
+    expect(state.selectedLabelId).toBe(labelB.id);
+    expect(state.messages.map((m) => m.id)).toEqual(["b-1"]);
+  });
+
+  it("给邮件打标签后列表与当前选中邮件同步带上标签", async () => {
+    const mail = message("m-1", accountA.id, "2026-10-21T10:00:00Z", "邮件");
+    useMailStore.setState({ messages: [mail], selectedMail: mail });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().setMessageLabel(mail.id, labelA.id, true);
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "set_message_label");
+    expect(call?.[1]).toEqual({ messageId: mail.id, labelId: labelA.id, assigned: true });
+    const state = useMailStore.getState();
+    expect(state.messages[0].labels).toEqual([labelA.id]);
+    expect(state.selectedMail?.labels).toEqual([labelA.id]);
+  });
+
+  it("正在浏览某标签时摘掉该标签，邮件立即从列表移出", async () => {
+    const mail = message("m-1", accountA.id, "2026-10-21T10:00:00Z", "邮件");
+    useMailStore.setState({
+      selectedLabelId: labelA.id,
+      messages: [{ ...mail, labels: [labelA.id] }],
+      selectedMail: { ...mail, labels: [labelA.id] },
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().setMessageLabel(mail.id, labelA.id, false);
+
+    const state = useMailStore.getState();
+    expect(state.messages).toHaveLength(0);
+    expect(state.selectedMail).toBeNull();
+  });
+
+  it("批量打标签只处理勾选的邮件并清空勾选", async () => {
+    const mailA = message("m-a", accountA.id, "2026-10-21T10:00:00Z", "A");
+    const mailB = message("m-b", accountA.id, "2026-10-22T10:00:00Z", "B");
+    useMailStore.setState({
+      messages: [mailA, mailB],
+      selectedIds: new Set([mailA.id]),
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().batchSetMessageLabel(labelA.id, true);
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    const state = useMailStore.getState();
+    expect(state.messages.find((m) => m.id === mailA.id)?.labels).toEqual([labelA.id]);
+    expect(state.messages.find((m) => m.id === mailB.id)?.labels).toEqual([]);
+    expect(state.selectedIds.size).toBe(0);
+  });
+
+  it("删除标签时清掉邮件上的关联，正在浏览该标签则退出标签视图", async () => {
+    const mail = message("m-1", accountA.id, "2026-10-21T10:00:00Z", "邮件");
+    useMailStore.setState({
+      labels: [labelA, labelB],
+      selectedLabelId: labelA.id,
+      messages: [{ ...mail, labels: [labelA.id, labelB.id] }],
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().deleteLabel(labelA.id);
+
+    const state = useMailStore.getState();
+    expect(state.labels.map((l) => l.id)).toEqual([labelB.id]);
+    expect(state.selectedLabelId).toBeNull();
+    expect(state.messages).toHaveLength(0);
+  });
+});
+
+describe("虚拟文件夹", () => {
+  const labelA: MailLabel = { id: "l-1", name: "工作", color: "#4a90d9" };
+  const virtualFolder = {
+    id: "vf-a",
+    name: "未读附件",
+    account_id: null,
+    inbox_only: true,
+    unread_only: true,
+    flagged_only: false,
+    has_attachments_only: true,
+    label_id: null,
+    keyword: "",
+  };
+
+  it("读取虚拟文件夹后写入全局列表", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_virtual_folders") return [virtualFolder];
+      return undefined;
+    });
+
+    await useMailStore.getState().loadVirtualFolders();
+
+    expect(invokeMock).toHaveBeenCalledWith("list_virtual_folders");
+    expect(useMailStore.getState().virtualFolders).toEqual([virtualFolder]);
+  });
+
+  it("进入虚拟文件夹视图时清空账户/文件夹/统一收件箱/标签并拉取条件查询结果", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      selectedFolder: "INBOX",
+      isUnifiedInbox: true,
+      selectedLabelId: "l-old",
+      messages: [message("old", accountA.id, "2026-10-20T10:00:00Z", "旧邮件")],
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_messages_by_virtual_folder") {
+        return [message("vf-1", accountA.id, "2026-10-21T10:00:00Z", "命中条件的邮件")];
+      }
+      return undefined;
+    });
+
+    await useMailStore.getState().selectVirtualFolder(virtualFolder.id);
+
+    const call = invokeMock.mock.calls.find(([command]) => command === "list_messages_by_virtual_folder");
+    expect(call?.[1]).toEqual({ folderId: virtualFolder.id, limit: 200 });
+    const state = useMailStore.getState();
+    expect(state.selectedVirtualFolderId).toBe(virtualFolder.id);
+    expect(state.selectedAccountId).toBeNull();
+    expect(state.selectedFolder).toBeNull();
+    expect(state.isUnifiedInbox).toBe(false);
+    expect(state.selectedLabelId).toBeNull();
+    expect(state.messages.map((m) => m.id)).toEqual(["vf-1"]);
+  });
+
+  it("迟到的虚拟文件夹查询结果不会覆盖后切换的视图", async () => {
+    const deferred: Array<(value: MailMessage[]) => void> = [];
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_messages_by_virtual_folder") {
+        return await new Promise<MailMessage[]>((resolve) => deferred.push(resolve));
+      }
+      return undefined;
+    });
+
+    const first = useMailStore.getState().selectVirtualFolder("vf-a");
+    const second = useMailStore.getState().selectVirtualFolder("vf-b");
+    // 先切到 b，再让 a 的请求迟到返回：结果必须被丢弃
+    deferred[0]([message("a-1", accountA.id, "2026-10-20T10:00:00Z", "A")]);
+    deferred[1]([message("b-1", accountA.id, "2026-10-21T10:00:00Z", "B")]);
+    await Promise.all([first, second]);
+
+    const state = useMailStore.getState();
+    expect(state.selectedVirtualFolderId).toBe("vf-b");
+    expect(state.messages.map((m) => m.id)).toEqual(["b-1"]);
+  });
+
+  it("删除虚拟文件夹时从列表移除，正在浏览它则退出该视图", async () => {
+    useMailStore.setState({
+      virtualFolders: [virtualFolder, { ...virtualFolder, id: "vf-b", name: "另一个" }],
+      selectedVirtualFolderId: virtualFolder.id,
+      messages: [message("vf-1", accountA.id, "2026-10-21T10:00:00Z", "命中")],
+      selectedMail: message("vf-1", accountA.id, "2026-10-21T10:00:00Z", "命中"),
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().deleteVirtualFolder(virtualFolder.id);
+
+    expect(invokeMock).toHaveBeenCalledWith("delete_virtual_folder", { folderId: virtualFolder.id });
+    const state = useMailStore.getState();
+    expect(state.virtualFolders.map((f) => f.id)).toEqual(["vf-b"]);
+    expect(state.selectedVirtualFolderId).toBeNull();
+    expect(state.messages).toHaveLength(0);
+    expect(state.selectedMail).toBeNull();
+  });
+
+  it("删除标签时把引用该标签的虚拟文件夹的 label_id 置空，视图本身保留", async () => {
+    useMailStore.setState({
+      labels: [labelA],
+      virtualFolders: [{ ...virtualFolder, label_id: labelA.id }],
+    });
+    invokeMock.mockImplementation(async () => undefined);
+
+    await useMailStore.getState().deleteLabel(labelA.id);
+
+    const state = useMailStore.getState();
+    expect(state.virtualFolders).toHaveLength(1);
+    expect(state.virtualFolders[0].label_id).toBeNull();
+  });
+
+  it("在虚拟文件夹视图里改已读状态后按条件重查，不满足条件的邮件立即移出", async () => {
+    const mail = message("vf-1", accountA.id, "2026-10-21T10:00:00Z", "命中");
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedVirtualFolderId: virtualFolder.id,
+      messages: [mail],
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "refresh_unread_counts") return [];
+      if (command === "list_folders_from_db") return [];
+      // 标为已读后条件「仅未读」不再满足，重查返回空列表
+      if (command === "list_messages_by_virtual_folder") return [];
+      return undefined;
+    });
+
+    await useMailStore.getState().toggleRead(mail.id, true);
+
+    await vi.waitFor(() => expect(useMailStore.getState().messages).toHaveLength(0));
+    expect(invokeMock).toHaveBeenCalledWith("list_messages_by_virtual_folder", {
+      folderId: virtualFolder.id,
+      limit: 200,
+    });
+  });
+
+  it("移动邮件后按条件重查，换文件夹但仍满足条件的邮件留在视图里", async () => {
+    const mail = message("vf-1", accountA.id, "2026-10-21T10:00:00Z", "命中");
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedVirtualFolderId: virtualFolder.id,
+      messages: [mail],
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "refresh_unread_counts") return [];
+      if (command === "list_folders_from_db") return [];
+      // 视图不限定收件箱，邮件移到别的文件夹后仍然命中，重查应把它带回来
+      if (command === "list_messages_by_virtual_folder") return [{ ...mail, folder: "Archive" }];
+      return undefined;
+    });
+
+    await useMailStore.getState().moveMessage(mail.id, "Archive");
+
+    await vi.waitFor(() =>
+      expect(useMailStore.getState().messages.map((m) => m.folder)).toEqual(["Archive"])
+    );
+    expect(invokeMock).toHaveBeenCalledWith("list_messages_by_virtual_folder", {
+      folderId: virtualFolder.id,
+      limit: 200,
+    });
+  });
+
+  it("删除账户后重查跨账户视图，列表不再挂着已删账户的邮件", async () => {
+    useMailStore.setState({
+      accounts: [accountA, accountB],
+      virtualFolders: [virtualFolder],
+      selectedVirtualFolderId: virtualFolder.id,
+      messages: [message("a-1", accountA.id, "2026-10-21T10:00:00Z", "A")],
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "refresh_unread_counts") return [];
+      if (command === "list_folders_from_db") return [];
+      if (command === "list_messages_by_virtual_folder") {
+        return [message("b-1", accountB.id, "2026-10-22T10:00:00Z", "B")];
+      }
+      return undefined;
+    });
+
+    await useMailStore.getState().deleteAccount(accountA.id);
+
+    await vi.waitFor(() =>
+      expect(useMailStore.getState().messages.map((m) => m.id)).toEqual(["b-1"])
+    );
+    expect(invokeMock).toHaveBeenCalledWith("list_messages_by_virtual_folder", {
+      folderId: virtualFolder.id,
+      limit: 200,
+    });
+  });
+});
+
+describe("发件人级远程图片记忆", () => {
+  it("读取后写入全局列表", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_remote_image_senders") {
+        return [{ address: "tracker@example.com", policy: "block" }];
+      }
+      return undefined;
+    });
+
+    await useMailStore.getState().loadRemoteImageSenders();
+
+    expect(invokeMock).toHaveBeenCalledWith("list_remote_image_senders");
+    expect(useMailStore.getState().remoteImageSenders).toEqual([
+      { address: "tracker@example.com", policy: "block" },
+    ]);
+  });
+
+  it("保存时地址归一化为小写，同一发件人只留一条记忆", async () => {
+    useMailStore.setState({
+      remoteImageSenders: [{ address: "friend@example.com", policy: "allow" }],
+    });
+
+    const ok = await useMailStore.getState().setRemoteImageSender(
+      "  Tracker@Example.COM ",
+      "block"
+    );
+
+    expect(ok).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith("set_remote_image_sender", {
+      address: "  Tracker@Example.COM ",
+      policy: "block",
+    });
+    const senders = useMailStore.getState().remoteImageSenders;
+    expect(senders).toHaveLength(2);
+    expect(senders.find((s) => s.address === "tracker@example.com")?.policy).toBe("block");
+    expect(senders.find((s) => s.address === "friend@example.com")?.policy).toBe("allow");
+
+    // 同一地址改档位是覆盖，不新增第二条
+    await useMailStore.getState().setRemoteImageSender("TRACKER@example.com", "allow");
+    expect(useMailStore.getState().remoteImageSenders).toHaveLength(2);
+    expect(
+      useMailStore.getState().remoteImageSenders.find(
+        (s) => s.address === "tracker@example.com"
+      )?.policy
+    ).toBe("allow");
+  });
+
+  it("保存失败时不改本地状态并返回 false", async () => {
+    invokeMock.mockRejectedValueOnce(new Error("db down"));
+
+    const ok = await useMailStore.getState().setRemoteImageSender(
+      "tracker@example.com",
+      "allow"
+    );
+
+    expect(ok).toBe(false);
+    expect(useMailStore.getState().remoteImageSenders).toEqual([]);
+  });
+
+  it("删除记忆后该发件人回到跟随全局", async () => {
+    useMailStore.setState({
+      remoteImageSenders: [
+        { address: "tracker@example.com", policy: "block" },
+        { address: "friend@example.com", policy: "allow" },
+      ],
+    });
+
+    await useMailStore.getState().clearRemoteImageSender("Tracker@Example.com");
+
+    expect(invokeMock).toHaveBeenCalledWith("clear_remote_image_sender", {
+      address: "Tracker@Example.com",
+    });
+    expect(useMailStore.getState().remoteImageSenders).toEqual([
+      { address: "friend@example.com", policy: "allow" },
+    ]);
   });
 });
 
@@ -365,13 +863,14 @@ describe("草稿", () => {
 
     const id = await useMailStore
       .getState()
-      .saveDraft("acc-a", "改过的主题", "[]", "[]", "正文", null, "draft-1");
+      .saveDraft("acc-a", "改过的主题", "[]", "[]", "[]", "正文", null, "draft-1");
 
     expect(id).toBe("draft-1");
     const saveCall = invokeMock.mock.calls.find(([command]) => command === "save_draft");
     expect(saveCall?.[1]).toMatchObject({
       accountId: "acc-a",
       subject: "改过的主题",
+      bcc: "[]",
       bodyText: "正文",
       bodyHtml: null,
       draftId: "draft-1",
@@ -384,10 +883,29 @@ describe("草稿", () => {
       return undefined;
     });
 
-    await useMailStore.getState().saveDraft("acc-a", "新草稿", "[]", "[]", "正文", null);
+    await useMailStore.getState().saveDraft("acc-a", "新草稿", "[]", "[]", "[]", "正文", null);
 
     const saveCall = invokeMock.mock.calls.find(([command]) => command === "save_draft");
     expect((saveCall?.[1] as { draftId: string | null }).draftId).toBeNull();
+  });
+
+  it("静默模式落库不弹提示，普通模式弹一次", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "save_draft") return "draft-1";
+      return undefined;
+    });
+    useMailStore.setState({ toasts: [] });
+
+    await useMailStore
+      .getState()
+      .saveDraft("acc-a", "自动保存", "[]", "[]", "[]", "正文", null, null, true);
+    // 自动保存每 3 秒可能落一次库，弹提示会盖住正在写的内容
+    expect(useMailStore.getState().toasts).toHaveLength(0);
+
+    await useMailStore
+      .getState()
+      .saveDraft("acc-a", "手动保存", "[]", "[]", "[]", "正文", null, null);
+    expect(useMailStore.getState().toasts).toHaveLength(1);
   });
 
   it("删除草稿后同时清掉列表与当前选中项", async () => {
@@ -725,6 +1243,137 @@ describe("同步分页", () => {
   });
 });
 
+describe("通知策略", () => {
+  // 用例会改设置 store，跑完复位，避免影响其他 describe
+  beforeEach(() => {
+    useSettingsStore.setState({
+      notificationsEnabled: true,
+      notificationScope: "all",
+      mutedAccountIds: [],
+    });
+  });
+
+  function mockSync(newSaved: number, extra: (command: string) => unknown = () => undefined) {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "sync_folder_messages") {
+        return { folder: "INBOX", total_fetched: newSaved, new_saved: newSaved, has_more: false };
+      }
+      if (command === "refresh_unread_counts") return [];
+      // 后台同步非当前账户时会补查文件夹列表，默认返回空列表（查不到就不误判成收件箱）
+      if (command === "list_folders_from_db") return extra(command) ?? [];
+      return extra(command);
+    });
+  }
+
+  it("默认策略下收件箱有新邮件会弹系统通知", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      folders: [folder("INBOX", "Inbox", 0)],
+    });
+    mockSync(3);
+
+    await useMailStore.getState().syncFolder(accountA, "INBOX", true);
+
+    expect(invokeMock).toHaveBeenCalledWith(
+      "show_new_mail_notification",
+      expect.objectContaining({ body: expect.stringContaining("3") })
+    );
+  });
+
+  it("总开关关闭后不弹系统通知，但应用内提示照常", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      folders: [folder("INBOX", "Inbox", 0)],
+    });
+    useSettingsStore.setState({ notificationsEnabled: false });
+    mockSync(2);
+
+    await useMailStore.getState().syncFolder(accountA, "INBOX", true);
+
+    expect(useMailStore.getState().toasts).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("show_new_mail_notification", expect.anything());
+  });
+
+  it("静音账户不弹系统通知，其他账户不受影响", async () => {
+    useMailStore.setState({
+      accounts: [accountA, accountB],
+      selectedAccountId: accountA.id,
+      folders: [folder("INBOX", "Inbox", 0)],
+    });
+    useSettingsStore.setState({ mutedAccountIds: [accountA.id] });
+    mockSync(1);
+
+    await useMailStore.getState().syncFolder(accountA, "INBOX", true);
+    expect(invokeMock).not.toHaveBeenCalledWith("show_new_mail_notification", expect.anything());
+
+    invokeMock.mockClear();
+    await useMailStore.getState().syncFolder(accountB, "INBOX", true);
+    expect(invokeMock).toHaveBeenCalledWith(
+      "show_new_mail_notification",
+      expect.anything()
+    );
+  });
+
+  it("「仅收件箱」范围下非收件箱文件夹的新邮件不弹通知", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      folders: [folder("INBOX", "Inbox", 0), folder("Sent", "Sent", 0)],
+    });
+    useSettingsStore.setState({ notificationScope: "inbox" });
+    mockSync(2);
+
+    await useMailStore.getState().syncFolder(accountA, "Sent", true);
+
+    expect(useMailStore.getState().toasts).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("show_new_mail_notification", expect.anything());
+  });
+
+  it("「仅收件箱」范围下后台同步非当前账户时补查文件夹列表，仍能正确通知", async () => {
+    // folders 只存当前账户的文件夹，后台同步 accountB 时不能拿 accountA 的同名文件夹冒充，
+    // 必须按账户补查一次 list_folders_from_db 才能拿到正确的 special_use
+    useMailStore.setState({
+      accounts: [accountA, accountB],
+      selectedAccountId: accountA.id,
+      folders: [folder("Sent", "Sent", 0)],
+    });
+    useSettingsStore.setState({ notificationScope: "inbox" });
+    mockSync(1, (command) => {
+      if (command === "list_folders_from_db") return [folder("INBOX", "Inbox", 0)];
+      return undefined;
+    });
+
+    await useMailStore.getState().syncFolder(accountB, "INBOX", true);
+
+    expect(invokeMock).toHaveBeenCalledWith("list_folders_from_db", { accountId: accountB.id });
+    expect(invokeMock).toHaveBeenCalledWith(
+      "show_new_mail_notification",
+      expect.anything()
+    );
+  });
+
+  it("加载更早拉到新邮件时同样受静音策略约束", async () => {
+    const first = message("m-1", accountA.id, "2026-10-20T10:00:00Z", "M1");
+    useMailStore.setState({ accounts: [accountA], messages: [first], folders: [folder("INBOX", "Inbox", 0)] });
+    useSettingsStore.setState({ mutedAccountIds: [accountA.id] });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "load_older_messages") {
+        return { folder: "INBOX", total_fetched: 5, new_saved: 5, has_more: false };
+      }
+      if (command === "list_messages_from_db") return [first];
+      if (command === "refresh_unread_counts") return [];
+      return undefined;
+    });
+
+    await useMailStore.getState().loadOlderMessages(accountA, "INBOX");
+
+    expect(useMailStore.getState().toasts).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("show_new_mail_notification", expect.anything());
+  });
+});
+
 describe("文件夹订阅", () => {
   it("切换订阅状态时调用后端命令并更新本地文件夹", async () => {
     useMailStore.setState({ folders: [folder("INBOX", "Inbox", 0), folder("Newsletters", null, 0)] });
@@ -951,6 +1600,82 @@ describe("批量操作", () => {
 
     useMailStore.getState().undoDelete();
     expect(useMailStore.getState().messages.map((m) => m.id)).toEqual([second.id]);
+    vi.useRealTimers();
+  });
+
+  it("发送先登记，撤销窗口内不调用后端 SMTP", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async () => undefined);
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "主题", "正文", null, []);
+    // 差 1 毫秒到点也必须仍未发送，否则延迟窗口等于没生效
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.anything());
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invokeMock).toHaveBeenCalledWith("send_mail", expect.objectContaining({ subject: "主题" }));
+    vi.useRealTimers();
+  });
+
+  it("撤销发送不调用后端 SMTP，并把内容落回草稿", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "save_draft") return "draft-undone";
+      return undefined;
+    });
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "主题", "正文", null, []);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.anything());
+
+    useMailStore.getState().undoSend();
+    // 撤销后即使远超窗口时长也不能再发出
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.anything());
+    expect(invokeMock).toHaveBeenCalledWith(
+      "save_draft",
+      expect.objectContaining({ subject: "主题", draftId: null })
+    );
+    vi.useRealTimers();
+  });
+
+  it("连续发送时前一批立即提交，撤销只作用于最后一封", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "save_draft") return "draft-x";
+      return undefined;
+    });
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "第一封", "正文", null, []);
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "第二封", "正文", null, []);
+    expect(invokeMock).toHaveBeenCalledWith("send_mail", expect.objectContaining({ subject: "第一封" }));
+
+    await vi.advanceTimersByTimeAsync(4999);
+    useMailStore.getState().undoSend();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.objectContaining({ subject: "第二封" }));
+    vi.useRealTimers();
+  });
+
+  it("撤销窗口结束后真正发送，并删除原草稿", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async () => undefined);
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "主题", "正文", null, [], "draft-1");
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.anything());
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invokeMock).toHaveBeenCalledWith("send_mail", expect.objectContaining({ subject: "主题" }));
+    expect(invokeMock).toHaveBeenCalledWith("delete_draft", { draftId: "draft-1" });
     vi.useRealTimers();
   });
 

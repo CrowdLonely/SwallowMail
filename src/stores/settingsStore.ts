@@ -1,5 +1,19 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import {
+  DEFAULT_SHORTCUTS,
+  ShortcutAction,
+  normalizeShortcuts,
+  parseBinding,
+} from "../utils/shortcuts";
+import {
+  NotificationScope,
+  normalizeNotificationPolicy,
+} from "../utils/notifications";
+import {
+  RemoteImagesPolicy,
+  normalizeRemoteImagesPolicy,
+} from "../utils/remoteImages";
 
 export interface Signature {
   accountId: string;
@@ -31,6 +45,16 @@ interface SettingsState {
   threadView: boolean;
   /** 关闭窗口时最小化到托盘而不是退出。 */
   closeToTray: boolean;
+  /** 快捷键绑定：动作 → 绑定字符串（如 `ctrl+shift+n`），解析与匹配见 utils/shortcuts。 */
+  shortcuts: Record<ShortcutAction, string>;
+  /** 新邮件系统通知总开关。 */
+  notificationsEnabled: boolean;
+  /** 通知范围：all 全部文件夹 / inbox 仅收件箱。 */
+  notificationScope: NotificationScope;
+  /** 静音账户 id 列表：命中则不弹系统通知，应用内 toast 不受影响。 */
+  mutedAccountIds: string[];
+  /** 远程图片全局三档策略；发件人级记忆在 mailStore，命中时覆盖此档。 */
+  remoteImagesPolicy: RemoteImagesPolicy;
   setLocale: (locale: string) => void;
   setTheme: (theme: "light" | "dark" | "system") => void;
   setSidebarWidth: (width: number) => void;
@@ -44,6 +68,12 @@ interface SettingsState {
   setListDensity: (density: "compact" | "comfortable") => void;
   setThreadView: (enabled: boolean) => void;
   setCloseToTray: (enabled: boolean) => void;
+  setShortcut: (action: ShortcutAction, binding: string) => void;
+  resetShortcuts: () => void;
+  setNotificationsEnabled: (enabled: boolean) => void;
+  setNotificationScope: (scope: NotificationScope) => void;
+  toggleAccountMuted: (accountId: string) => void;
+  setRemoteImagesPolicy: (policy: RemoteImagesPolicy) => void;
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -60,6 +90,11 @@ export const useSettingsStore = create<SettingsState>()(
       listDensity: "comfortable" as const,
       threadView: false,
       closeToTray: true,
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+      notificationsEnabled: true,
+      notificationScope: "all" as const,
+      mutedAccountIds: [],
+      remoteImagesPolicy: "banner" as const,
       setLocale: (locale) => set({ locale }),
       setTheme: (theme) => set({ theme }),
       setSidebarWidth: (width) => set({ sidebarWidth: width }),
@@ -81,16 +116,48 @@ export const useSettingsStore = create<SettingsState>()(
       setListDensity: (density) => set({ listDensity: density }),
       setThreadView: (enabled) => set({ threadView: enabled }),
       setCloseToTray: (enabled) => set({ closeToTray: enabled }),
+      // 非法绑定不收，回落该动作默认值：UI 已拦一道，这里再兜一层，
+      // 防止别处直接调用 store 时把不可解析的字符串写进持久化
+      setShortcut: (action, binding) =>
+        set((s) => ({
+          shortcuts: {
+            ...s.shortcuts,
+            [action]: parseBinding(binding) ? binding : DEFAULT_SHORTCUTS[action],
+          },
+        })),
+      resetShortcuts: () => set({ shortcuts: { ...DEFAULT_SHORTCUTS } }),
+      setNotificationsEnabled: (enabled) => set({ notificationsEnabled: enabled }),
+      setNotificationScope: (scope) => set({ notificationScope: scope }),
+      toggleAccountMuted: (accountId) =>
+        set((s) => ({
+          mutedAccountIds: s.mutedAccountIds.includes(accountId)
+            ? s.mutedAccountIds.filter((id) => id !== accountId)
+            : [...s.mutedAccountIds, accountId],
+        })),
+      setRemoteImagesPolicy: (policy) => set({ remoteImagesPolicy: policy }),
     }),
     { name: "swallow-settings",
       // 旧版本可能存着已下线的挡位（60s/120s），这里统一归一到有效挡位，
       // 否则下拉框会因为 value 匹配不到任何 option 而显示空白。
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<SettingsState>;
+        const policy = normalizeNotificationPolicy({
+          enabled: p.notificationsEnabled,
+          scope: p.notificationScope,
+          mutedAccountIds: p.mutedAccountIds,
+        });
         return {
           ...current,
           ...p,
           syncIntervalMs: normalizeSyncInterval(p.syncIntervalMs ?? current.syncIntervalMs),
+          // 老版本没有 shortcuts 字段，缺项回落默认，否则快捷键会整体失效且面板显示空白
+          shortcuts: normalizeShortcuts(p.shortcuts),
+          // 老版本没有通知策略字段，缺项回落默认（开、全部文件夹、无静音账户）
+          notificationsEnabled: policy.enabled,
+          notificationScope: policy.scope,
+          mutedAccountIds: policy.mutedAccountIds,
+          // 老版本没有远程图片策略，缺项回落 banner（与旧行为一致）
+          remoteImagesPolicy: normalizeRemoteImagesPolicy(p.remoteImagesPolicy),
         };
       },
     }

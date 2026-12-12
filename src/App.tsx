@@ -13,6 +13,7 @@ import { EditAccountDialog } from "./components/account/EditAccountDialog";
 import { AddAccountDialog } from "./components/account/AddAccountDialog";
 import { useMailStore } from "./stores/mailStore";
 import { useSettingsStore } from "./stores/settingsStore";
+import { bindingMatches, findConflict } from "./utils/shortcuts";
 import i18n from "./i18n";
 
 /** 阅读器至少保留的宽度，拖动左右两栏时用它兜底 */
@@ -42,6 +43,7 @@ export default function App() {
   const {
     theme, syncIntervalMs, locale, closeToTray,
     sidebarWidth, mailListWidth, setSidebarWidth, setMailListWidth,
+    shortcuts,
   } = useSettingsStore();
 
   useEffect(() => {
@@ -128,6 +130,12 @@ export default function App() {
               true,
               isInbox && result.new_saved > 0 ? { [account.id]: result.new_saved } : {}
             );
+          } else if (latest.selectedLabelId) {
+            // 标签视图与虚拟文件夹都是条件聚合视图，IDLE 推送来的新邮件不会自动出现在列表里，
+            // 必须按当前条件重查一次，否则要等下一轮轮询才刷新
+            void latest.selectLabel(latest.selectedLabelId, true);
+          } else if (latest.selectedVirtualFolderId) {
+            void latest.selectVirtualFolder(latest.selectedVirtualFolderId, true);
           } else if (latest.selectedAccountId === account.id && latest.selectedFolder === folder) {
             // 静默刷新：新邮件到达时不切 loading 态，否则整个列表会被「加载中」替换一下造成闪动；
             // 条数要按「已加载 + 本轮新增」取，否则最旧的那封会被挤出窗口，会话分组在页边界处被拆开
@@ -182,12 +190,17 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if ((e.target as HTMLElement).isContentEditable) return;
 
-      if (e.key === "Delete" || e.key === "Backspace") {
+      // 改造前 Delete 与 Backspace 都能删邮件，这里保留 Backspace 兼容；
+      // 一旦用户把 Backspace 分给别的动作，就让位给那条绑定，避免一个键触发两件事
+      const backspaceFree = findConflict(shortcuts, "Backspace", "delete") === null;
+      const deleteHit = bindingMatches(e, shortcuts.delete) || (backspaceFree && bindingMatches(e, "Backspace"));
+
+      if (deleteHit) {
         if (selectedMail) {
           e.preventDefault();
           deleteMessage(selectedMail.id);
         }
-      } else if (e.key === "r" && !e.ctrlKey && !e.metaKey) {
+      } else if (bindingMatches(e, shortcuts.reply)) {
         if (selectedMail) {
           e.preventDefault();
           handleCompose({
@@ -197,27 +210,27 @@ export default function App() {
             body: `\n\n${t("mail.originalMessage")}\n${selectedMail.body_text || selectedMail.preview || ""}`,
           });
         }
-      } else if (e.key === "m") {
+      } else if (bindingMatches(e, shortcuts.toggleRead)) {
         if (selectedMail) {
           e.preventDefault();
           toggleRead(selectedMail.id, !selectedMail.is_read);
         }
-      } else if (e.key === "j") {
+      } else if (bindingMatches(e, shortcuts.nextMail)) {
         e.preventDefault();
         const idx = messages.findIndex((m) => m.id === selectedMail?.id);
         if (idx < messages.length - 1) setSelectedMail(messages[idx + 1]);
-      } else if (e.key === "k") {
+      } else if (bindingMatches(e, shortcuts.prevMail)) {
         e.preventDefault();
         const idx = messages.findIndex((m) => m.id === selectedMail?.id);
         if (idx > 0) setSelectedMail(messages[idx - 1]);
-      } else if (e.key === "n" && !e.ctrlKey && !e.metaKey) {
+      } else if (bindingMatches(e, shortcuts.compose)) {
         e.preventDefault();
         handleCompose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedMail, messages, accounts]);
+  }, [selectedMail, messages, accounts, shortcuts]);
 
   const handleCompose = (initialData?: ComposeInitialData | null) => {
     // 没有账户时写信窗口既没有发件人也没有 SMTP 配置，直接拦掉并提示先添加账户
@@ -290,11 +303,13 @@ export default function App() {
     handleCompose({
       to: formatAddrs(selectedMail.to),
       cc: formatAddrs(selectedMail.cc),
+      bcc: formatAddrs(selectedMail.bcc ?? []),
       subject: selectedMail.subject,
       body: selectedMail.body_text || "",
       bodyHtml: selectedMail.body_html || undefined,
       draftId: selectedMail.id,
       accountId: selectedMail.account_id,
+      fromAddress: selectedMail.from[0]?.address ?? null,
     });
     setSelectedMail(null);
   }, [selectedMail?.id]);
