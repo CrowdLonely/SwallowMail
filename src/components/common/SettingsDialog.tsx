@@ -4,11 +4,16 @@ import { LuX } from "react-icons/lu";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useMailStore, MailAccount, MailRule, MailLabel, FolderMapping, VirtualFolder,
-  RuleActionKey, RuleCondition, RuleField, RuleOperator,
+  AutoReplyConfig, RuleActionKey, RuleCondition, RuleField, RuleOperator, AiConfig,
 } from "../../stores/mailStore";
 import { useSettingsStore, SYNC_INTERVAL_OPTIONS } from "../../stores/settingsStore";
+import { useAppLockStore } from "../../stores/appLockStore";
+import { PIN_MAX_LENGTH, checkPin, sanitizePin } from "../../utils/appLock";
 import { NotificationScope } from "../../utils/notifications";
 import { normalizeRemoteImagesPolicy } from "../../utils/remoteImages";
+import { MAX_CUSTOM_THEMES, parseThemeFile } from "../../utils/theme";
+import { open } from "@tauri-apps/plugin-dialog";
+import { SUPPORTED_LANGUAGES } from "../../i18n/languages";
 import {
   SHORTCUT_ACTIONS,
   ShortcutAction,
@@ -24,6 +29,7 @@ const SETTINGS_TABS = [
   { id: "notifications", label: "settings.notifications" },
   { id: "remoteImages", label: "settings.remoteImages" },
   { id: "shortcuts", label: "settings.shortcuts" },
+  { id: "appLock", label: "settings.appLock" },
   { id: "microsoft", label: "settings.microsoftAuth" },
   { id: "google", label: "settings.googleAuth" },
   { id: "signature", label: "settings.signature" },
@@ -31,6 +37,8 @@ const SETTINGS_TABS = [
   { id: "labels", label: "settings.labels" },
   { id: "virtualFolders", label: "settings.virtualFolders" },
   { id: "folderMapping", label: "settings.folderMapping" },
+  { id: "autoReply", label: "settings.autoReplyTab" },
+  { id: "ai", label: "settings.aiTab" },
 ] as const;
 
 type SettingsTabId = (typeof SETTINGS_TABS)[number]["id"];
@@ -48,15 +56,19 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const {
     accounts, listRules, saveRule, deleteRule, getFolderMapping, saveFolderMapping, folders,
+    getAutoReplyConfig, saveAutoReplyConfig,
+    getAiConfig, saveAiConfig,
     labels, loadLabels, saveLabel, deleteLabel,
     virtualFolders, loadVirtualFolders, saveVirtualFolder, deleteVirtualFolder,
   } = useMailStore();
   const {
     locale, theme, signatures, syncIntervalMs, defaultHtmlMode, closeToTray,
     threadView, listDensity,
+    customThemes, activeCustomThemeId,
     setLocale, setTheme, setSignature, removeSignature,
     setSyncInterval, setDefaultHtmlMode, setCloseToTray,
     setThreadView, setListDensity,
+    addCustomTheme, removeCustomTheme, setActiveCustomTheme,
   } = useSettingsStore();
   const [activeTab, setActiveTab] = useState<SettingsTabId>("appearance");
   const [selectedAccountId, setSelectedAccountId] = useState<string>(
@@ -67,6 +79,74 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
     const existing = signatures.find((s) => s.accountId === accounts[0].id);
     return existing?.content || "";
   });
+  const [themeNotice, setThemeNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  /**
+   * 桌面小组件的开关状态。
+   *
+   * 权威状态在后端（窗口是否真的开着），这里只做回填与展示：
+   * 托盘菜单也能改它，若只存前端就会和托盘勾选态打架。
+   */
+  const [widgetVisible, setWidgetVisible] = useState(false);
+
+  useEffect(() => {
+    void invoke<boolean>("get_widget_visible")
+      .then(setWidgetVisible)
+      .catch(() => {});
+  }, []);
+
+  const handleWidgetVisible = async (visible: boolean) => {
+    // 先动开关再发命令：失败时回滚，避免界面与窗口状态长时间不一致
+    setWidgetVisible(visible);
+    try {
+      await invoke("set_widget_visible", { visible });
+    } catch (error) {
+      setWidgetVisible(!visible);
+      useMailStore
+        .getState()
+        .showToast(t("toast.widgetToggleFailed", { error: String(error) }), "error");
+    }
+  };
+
+  /**
+   * 导入主题文件：选文件 → 后端读文本 → 前端纯函数解析 → 落 store 并启用。
+   *
+   * 解析失败要区分具体原因（JSON 语法 / 缺字段 / 颜色写错），否则用户只知道「导入失败」，
+   * 手里那份文件改哪儿全靠猜。
+   */
+  const handleImportTheme = async () => {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    }).catch(() => null);
+    if (typeof picked !== "string") return;
+    let raw: string;
+    try {
+      raw = await invoke<string>("read_theme_file", { path: picked });
+    } catch (err) {
+      const message = String(err);
+      setThemeNotice({
+        ok: false,
+        text: message.includes("theme_file_too_large")
+          ? t("settings.themeFileTooLarge")
+          : message.includes("theme_file_not_found")
+            ? t("settings.themeFileNotFound")
+            : t("settings.themeFileUnreadable"),
+      });
+      return;
+    }
+    const result = parseThemeFile(raw);
+    if (!result.ok) {
+      setThemeNotice({ ok: false, text: t(`settings.themeIssue.${result.issue}`) });
+      return;
+    }
+    const id = addCustomTheme(result.theme);
+    if (!id) {
+      setThemeNotice({ ok: false, text: t("settings.themeLimit", { max: MAX_CUSTOM_THEMES }) });
+      return;
+    }
+    setThemeNotice({ ok: true, text: t("settings.themeImported", { name: result.theme.name }) });
+  };
 
   const handleAccountChange = (accountId: string) => {
     setSelectedAccountId(accountId);
@@ -108,18 +188,69 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
                 <div className="settings-row">
                   <label>{t("settings.language")}</label>
                   <select value={locale} onChange={(e) => setLocale(e.target.value)}>
-                    <option value="zh-CN">中文</option>
-                    <option value="en">English</option>
+                    {SUPPORTED_LANGUAGES.map((language) => (
+                      <option key={language.code} value={language.code}>
+                        {language.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div className="settings-row">
                   <label>{t("settings.theme")}</label>
-                  <select value={theme} onChange={(e) => setTheme(e.target.value as "light" | "dark" | "system")}>
+                  <select
+                    value={theme}
+                    onChange={(e) => {
+                      // 选内置主题即退出自定义主题，否则下拉框点了没反应
+                      setTheme(e.target.value as "light" | "dark" | "system");
+                      setActiveCustomTheme(null);
+                    }}
+                  >
                     <option value="system">{t("settings.system")}</option>
                     <option value="light">{t("settings.light")}</option>
                     <option value="dark">{t("settings.dark")}</option>
                   </select>
                 </div>
+                <div className="settings-row">
+                  <label>{t("settings.customTheme")}</label>
+                  <select
+                    value={activeCustomThemeId ?? ""}
+                    onChange={(e) => setActiveCustomTheme(e.target.value || null)}
+                  >
+                    <option value="">{t("settings.customThemeNone")}</option>
+                    {customThemes.map((item) => (
+                      <option key={item.id} value={item.id}>{item.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div className="settings-row">
+                  <label>{t("settings.themeFile")}</label>
+                  <div className="settings-actions">
+                    <button
+                      type="button"
+                      className="settings-action-btn"
+                      onClick={() => void handleImportTheme()}
+                    >
+                      {t("settings.importTheme")}
+                    </button>
+                    {activeCustomThemeId && (
+                      <button
+                        type="button"
+                        className="settings-action-btn"
+                        onClick={() => {
+                          removeCustomTheme(activeCustomThemeId);
+                          setThemeNotice(null);
+                        }}
+                      >
+                        {t("settings.removeTheme")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {themeNotice && (
+                  <p className={themeNotice.ok ? "settings-hint" : "settings-hint-error"}>
+                    {themeNotice.text}
+                  </p>
+                )}
                 <div className="settings-row">
                   <label>{t("settings.viewMode")}</label>
                   <select
@@ -174,6 +305,14 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
                     onChange={(e) => setCloseToTray(e.target.checked)}
                   />
                 </div>
+                <div className="settings-row">
+                  <label>{t("settings.desktopWidget")}</label>
+                  <input
+                    type="checkbox"
+                    checked={widgetVisible}
+                    onChange={(e) => void handleWidgetVisible(e.target.checked)}
+                  />
+                </div>
               </section>
             )}
 
@@ -192,6 +331,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             {activeTab === "shortcuts" && (
               <section className="settings-section">
                 <ShortcutsSection />
+              </section>
+            )}
+
+            {activeTab === "appLock" && (
+              <section className="settings-section">
+                <AppLockSection />
               </section>
             )}
 
@@ -298,6 +443,30 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
                 ) : (
                   <p className="settings-hint">{t("sidebar.addAccount")}</p>
                 )}
+              </section>
+            )}
+
+            {activeTab === "autoReply" && (
+              <section className="settings-section">
+                {accounts.length > 0 ? (
+                  <AutoReplyManager
+                    accounts={accounts}
+                    getAutoReplyConfig={getAutoReplyConfig}
+                    saveAutoReplyConfig={saveAutoReplyConfig}
+                    t={t}
+                  />
+                ) : (
+                  <p className="settings-hint">{t("sidebar.addAccount")}</p>
+                )}
+              </section>
+            )}
+            {activeTab === "ai" && (
+              <section className="settings-section">
+                <AiSettingsManager
+                  getAiConfig={getAiConfig}
+                  saveAiConfig={saveAiConfig}
+                  t={t}
+                />
               </section>
             )}
           </div>
@@ -783,6 +952,110 @@ function RemoteImagesSection() {
 }
 
 /**
+ * 应用锁：开启 / 关闭 PIN 锁。
+ *
+ * 开关状态只认后端读回来的数据库记录（见 stores/appLockStore），这里不持久化任何东西；
+ * 关闭必须先验证当前 PIN，避免别人打开设置页就能把锁摘掉。
+ * 想改 PIN 就先关闭再重新开启，比额外维护一套「旧 PIN + 新 PIN + 确认」表单更少出错。
+ */
+function AppLockSection() {
+  const { t } = useTranslation();
+  const { enabled, busy, error, enable, disable, clearError } = useAppLockStore();
+  const [pin, setPin] = useState("");
+  const [confirmPin, setConfirmPin] = useState("");
+
+  const issue = checkPin(pin);
+  const mismatch = confirmPin.length > 0 && confirmPin !== pin;
+  const issueText = issue
+    ? t(`appLock.issue.${issue}`)
+    : mismatch
+      ? t("appLock.issue.mismatch")
+      : null;
+
+  const handlePinChange = (value: string) => {
+    setPin(sanitizePin(value));
+    if (error) clearError();
+  };
+
+  const handleEnable = async () => {
+    if (busy || issue !== null || pin !== confirmPin) return;
+    const ok = await enable(pin);
+    if (ok) {
+      setPin("");
+      setConfirmPin("");
+    }
+  };
+
+  const handleDisable = async () => {
+    if (busy || issue !== null) return;
+    const ok = await disable(pin);
+    if (ok) setPin("");
+  };
+
+  return (
+    <>
+      {enabled ? (
+        <>
+          <p className="settings-hint">{t("appLock.enabledHint")}</p>
+          <div className="settings-row">
+            <label>{t("appLock.currentPin")}</label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              maxLength={PIN_MAX_LENGTH}
+              value={pin}
+              placeholder={t("appLock.pinPlaceholder")}
+              onChange={(e) => handlePinChange(e.target.value)}
+            />
+          </div>
+          <button className="save-sig-btn" disabled={busy || issue !== null} onClick={() => void handleDisable()}>
+            {t("appLock.disable")}
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="settings-hint">{t("appLock.setupHint")}</p>
+          <div className="settings-row">
+            <label>{t("appLock.newPin")}</label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              maxLength={PIN_MAX_LENGTH}
+              value={pin}
+              placeholder={t("appLock.pinPlaceholder")}
+              onChange={(e) => handlePinChange(e.target.value)}
+            />
+          </div>
+          <div className="settings-row">
+            <label>{t("appLock.confirmPin")}</label>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoComplete="off"
+              maxLength={PIN_MAX_LENGTH}
+              value={confirmPin}
+              placeholder={t("appLock.pinPlaceholder")}
+              onChange={(e) => setConfirmPin(sanitizePin(e.target.value))}
+            />
+          </div>
+          <button
+            className="save-sig-btn"
+            disabled={busy || issue !== null || confirmPin !== pin}
+            onClick={() => void handleEnable()}
+          >
+            {t("appLock.enable")}
+          </button>
+        </>
+      )}
+      {issueText && <p className="settings-hint">{issueText}</p>}
+      {error && <p className="error">{t(error)}</p>}
+    </>
+  );
+}
+
+/**
  * 通知策略：总开关 + 范围 + 按账户静音。
  *
  * 只控制系统通知（桌面角标弹窗）；应用内 toast 不受影响，否则静音账户来了邮件
@@ -1008,6 +1281,190 @@ function FolderMappingManager({ accounts, folders, getFolderMapping, saveFolderM
         </div>
       ))}
       <button className="save-sig-btn" onClick={handleSave}>{t("settings.saveFolderMapping")}</button>
+    </div>
+  );
+}
+
+/** RFC3339 → `datetime-local` 需要的本地时间串；空值或非法值给空串 */
+function toLocalDateTime(iso: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** `datetime-local` 的本地时间串 → UTC ISO 串；清空表示不限制该端 */
+function fromLocalDateTime(value: string): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+/**
+ * 休假自动回复：按账户配置开关、时间窗、主题与正文。
+ *
+ * 真正的判定与发信在后端增量同步时执行，这里只负责读写配置。
+ * 开关与正文的合法性由后端兜底校验（同步线程直接读配置，不能只靠界面拦截）。
+ */
+function AutoReplyManager({ accounts, getAutoReplyConfig, saveAutoReplyConfig, t }: {
+  accounts: { id: string; display_name: string; email_address: string }[];
+  getAutoReplyConfig: (accountId: string) => Promise<AutoReplyConfig>;
+  saveAutoReplyConfig: (config: AutoReplyConfig) => Promise<boolean>;
+  t: (key: string) => string;
+}) {
+  const [accountId, setAccountId] = useState(accounts[0]?.id || "");
+  const [config, setConfig] = useState<AutoReplyConfig>({
+    account_id: accounts[0]?.id || "",
+    enabled: false,
+    subject: "",
+    body: "",
+    start_at: null,
+    end_at: null,
+  });
+
+  useEffect(() => {
+    if (!accountId) return;
+    let cancelled = false;
+    getAutoReplyConfig(accountId).then((loaded) => {
+      // 快速切账户时后到的响应不能覆盖当前账户的配置
+      if (!cancelled) setConfig(loaded);
+    });
+    return () => { cancelled = true; };
+  }, [accountId]);
+
+  const handleSave = () => saveAutoReplyConfig({ ...config, account_id: accountId });
+
+  return (
+    <div className="auto-reply-manager">
+      <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+        {accounts.map((a) => <option key={a.id} value={a.id}>{a.display_name || a.email_address}</option>)}
+      </select>
+      <div className="settings-row">
+        <label>{t("settings.autoReply.enabled")}</label>
+        <input
+          type="checkbox"
+          checked={config.enabled}
+          onChange={(e) => setConfig((c) => ({ ...c, enabled: e.target.checked }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.autoReply.startAt")}</label>
+        <input
+          className="settings-input"
+          type="datetime-local"
+          value={toLocalDateTime(config.start_at)}
+          onChange={(e) => setConfig((c) => ({ ...c, start_at: fromLocalDateTime(e.target.value) }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.autoReply.endAt")}</label>
+        <input
+          className="settings-input"
+          type="datetime-local"
+          value={toLocalDateTime(config.end_at)}
+          onChange={(e) => setConfig((c) => ({ ...c, end_at: fromLocalDateTime(e.target.value) }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.autoReply.subject")}</label>
+        <input
+          className="settings-input"
+          type="text"
+          value={config.subject}
+          placeholder={t("settings.autoReply.subjectPlaceholder")}
+          onChange={(e) => setConfig((c) => ({ ...c, subject: e.target.value }))}
+        />
+      </div>
+      <label className="auto-reply-body-label">{t("settings.autoReply.body")}</label>
+      <textarea
+        className="signature-editor"
+        value={config.body}
+        placeholder={t("settings.autoReply.bodyPlaceholder")}
+        onChange={(e) => setConfig((c) => ({ ...c, body: e.target.value }))}
+      />
+      <p className="settings-hint">{t("settings.autoReply.hint")}</p>
+      <button className="save-sig-btn" onClick={handleSave}>{t("settings.autoReply.save")}</button>
+    </div>
+  );
+}
+
+/**
+ * AI 助手设置：只暴露 OpenAI 兼容协议的三要素，不做厂商下拉。
+ *
+ * 加厂商下拉意味着要为每家维护地址与模型清单，模型名一变就得发版；
+ * 直接让用户填地址与模型，OpenAI、DeepSeek、Kimi、Ollama 都能用同一套配置。
+ * 合法性由后端兜底校验（启用时地址与模型都不能为空）。
+ */
+function AiSettingsManager({ getAiConfig, saveAiConfig, t }: {
+  getAiConfig: () => Promise<AiConfig>;
+  saveAiConfig: (config: AiConfig) => Promise<boolean>;
+  t: (key: string) => string;
+}) {
+  const [config, setConfig] = useState<AiConfig>({
+    enabled: false, base_url: "", model: "", api_key: "",
+  });
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getAiConfig().then((value) => {
+      if (cancelled) return;
+      setConfig(value);
+      setLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, [getAiConfig]);
+
+  return (
+    <div className="ai-settings-manager">
+      <div className="settings-row">
+        <label>{t("settings.ai.enabled")}</label>
+        <input
+          type="checkbox"
+          checked={config.enabled}
+          onChange={(e) => setConfig((c) => ({ ...c, enabled: e.target.checked }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.ai.baseUrl")}</label>
+        <input
+          className="settings-input"
+          type="text"
+          value={config.base_url}
+          placeholder={t("settings.ai.baseUrlPlaceholder")}
+          onChange={(e) => setConfig((c) => ({ ...c, base_url: e.target.value }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.ai.model")}</label>
+        <input
+          className="settings-input"
+          type="text"
+          value={config.model}
+          placeholder={t("settings.ai.modelPlaceholder")}
+          onChange={(e) => setConfig((c) => ({ ...c, model: e.target.value }))}
+        />
+      </div>
+      <div className="settings-row">
+        <label>{t("settings.ai.apiKey")}</label>
+        <input
+          className="settings-input"
+          type="password"
+          value={config.api_key}
+          placeholder={t("settings.ai.apiKeyPlaceholder")}
+          onChange={(e) => setConfig((c) => ({ ...c, api_key: e.target.value }))}
+        />
+      </div>
+      <p className="settings-hint">{t("settings.ai.hint")}</p>
+      <button
+        className="save-sig-btn"
+        disabled={!loaded}
+        onClick={() => saveAiConfig(config)}
+      >
+        {t("settings.ai.save")}
+      </button>
     </div>
   );
 }

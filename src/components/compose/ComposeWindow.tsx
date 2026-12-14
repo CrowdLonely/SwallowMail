@@ -207,8 +207,8 @@ export function draftFingerprint(fields: DraftFields): string {
 export interface DraftAutoSaver {
   /** 记录当前内容并重置计时；内容为空或与上次已落库内容一致时不安排保存。 */
   schedule(fields: DraftFields): void;
-  /** 立即落库待保存的编辑，用于窗口关闭前兜底；没有待保存内容时直接返回。 */
-  flush(fields: DraftFields): Promise<void>;
+  /** 立即落库待保存的编辑，用于窗口关闭前兜底；没有待保存内容时直接返回。返回是否真的写了库。 */
+  flush(fields: DraftFields): Promise<boolean>;
   /** 放弃待执行的保存，用于发送、定时发送与丢弃。 */
   cancel(): void;
   /** 标记内容已由手动保存落库，避免随后的自动保存重复写一次。 */
@@ -257,10 +257,11 @@ export function createDraftAutoSaver(
       // 只有计时器还挂着才算「有待保存的编辑」；已经落库的内容不必再写一遍
       const pending = timer !== null;
       clearTimer();
-      if (!pending || !hasDraftContent(fields)) return Promise.resolve();
+      if (!pending || !hasDraftContent(fields)) return Promise.resolve(false);
       const fingerprint = draftFingerprint(fields);
-      if (fingerprint === lastSaved) return Promise.resolve();
-      return persist(fields, fingerprint);
+      if (fingerprint === lastSaved) return Promise.resolve(false);
+      // 返回值供关窗路径判断「这次关窗是否真的存了新内容」，从而决定要不要同步服务器草稿
+      return persist(fields, fingerprint).then(() => true);
     },
     cancel() {
       clearTimer();
@@ -332,6 +333,7 @@ export function ComposeWindow({
     sendMail,
     sending,
     saveDraft,
+    syncDraftToServer,
     loadContacts,
     loadTemplates,
     saveTemplate,
@@ -383,6 +385,8 @@ export function ComposeWindow({
   const [scheduling, setScheduling] = useState(false);
   /** 本次内容已成功安排发送：窗口里还留着同一份正文，再点「发送」就会重复投递一封 */
   const [scheduledOk, setScheduledOk] = useState(false);
+  /** 是否请求已读回执：只在本次发送时加请求头，不随草稿保存 */
+  const [requestReceipt, setRequestReceipt] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composeRef = useRef<HTMLDivElement>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -677,7 +681,7 @@ export function ComposeWindow({
     autoSavePausedRef.current = true;
     try {
       const { finalBody, finalHtml } = buildBodies();
-      await sendMail(account, fromAddr, toAddrs, ccAddrs, bccAddrs, subject, finalBody, finalHtml, attachments, draftIdRef.current);
+      await sendMail(account, fromAddr, toAddrs, ccAddrs, bccAddrs, subject, finalBody, finalHtml, attachments, draftIdRef.current, requestReceipt);
       onClose();
     } catch (e) {
       autoSavePausedRef.current = false;
@@ -791,6 +795,8 @@ export function ComposeWindow({
       draftIdRef.current = id;
       // 内容刚落库，同步指纹，避免 3 秒计时器到点后再写一遍
       autoSaver.markSaved({ subject, to, cc, bcc, body, bodyHtml, htmlMode });
+      // 手动保存才推服务器草稿箱；不等待它完成，网络慢不该卡住关窗
+      void syncDraftToServer(id);
       onClose();
     } catch (e) {
       setError(String(e));
@@ -800,9 +806,16 @@ export function ComposeWindow({
   /**
    * 关闭窗口：先把 3 秒防抖窗口里还没落库的编辑立即存一次。
    * 否则用户打完最后一句就点 ×，这段内容会凭空丢失。
+   * 这次兜底落库等同于一次手动保存，落库成功才推服务器草稿箱；
+   * 没有待保存内容时不再重复 APPEND，避免每次关窗都白跑一趟网络。
    */
   const handleClose = () => {
-    void autoSaver.flush({ subject, to, cc, bcc, body, bodyHtml, htmlMode }).catch(() => {});
+    void autoSaver
+      .flush({ subject, to, cc, bcc, body, bodyHtml, htmlMode })
+      .then((saved) => {
+        if (saved && draftIdRef.current) void syncDraftToServer(draftIdRef.current);
+      })
+      .catch(() => {});
     onClose();
   };
 
@@ -1159,6 +1172,14 @@ export function ComposeWindow({
           <LuClock size={15} />
         </button>
         <button className="discard-btn" onClick={handleDiscard}>{t("compose.discard")}</button>
+        <label className="receipt-toggle" title={t("compose.requestReceiptHint")}>
+          <input
+            type="checkbox"
+            checked={requestReceipt}
+            onChange={(e) => setRequestReceipt(e.target.checked)}
+          />
+          {t("compose.requestReceipt")}
+        </label>
         <input
           ref={fileInputRef}
           type="file"

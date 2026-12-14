@@ -14,6 +14,13 @@ import {
   RemoteImagesPolicy,
   normalizeRemoteImagesPolicy,
 } from "../utils/remoteImages";
+import {
+  CustomTheme,
+  MAX_CUSTOM_THEMES,
+  createThemeId,
+  normalizeCustomThemes,
+} from "../utils/theme";
+import { DEFAULT_LANGUAGE, normalizeLanguage } from "../i18n/languages";
 
 export interface Signature {
   accountId: string;
@@ -55,6 +62,10 @@ interface SettingsState {
   mutedAccountIds: string[];
   /** 远程图片全局三档策略；发件人级记忆在 mailStore，命中时覆盖此档。 */
   remoteImagesPolicy: RemoteImagesPolicy;
+  /** 导入的自定义主题；配色与校验见 utils/theme，只存在本机持久化里。 */
+  customThemes: CustomTheme[];
+  /** 当前启用的自定义主题 id；非空时覆盖 theme（内置明/暗/跟随系统）。 */
+  activeCustomThemeId: string | null;
   setLocale: (locale: string) => void;
   setTheme: (theme: "light" | "dark" | "system") => void;
   setSidebarWidth: (width: number) => void;
@@ -74,12 +85,16 @@ interface SettingsState {
   setNotificationScope: (scope: NotificationScope) => void;
   toggleAccountMuted: (accountId: string) => void;
   setRemoteImagesPolicy: (policy: RemoteImagesPolicy) => void;
+  /** 追加一套自定义主题并立即启用；超出上限返回 null（UI 据此提示）。 */
+  addCustomTheme: (theme: Omit<CustomTheme, "id">) => string | null;
+  removeCustomTheme: (id: string) => void;
+  setActiveCustomTheme: (id: string | null) => void;
 }
 
 export const useSettingsStore = create<SettingsState>()(
   persist(
     (set, get) => ({
-      locale: "zh-CN",
+      locale: DEFAULT_LANGUAGE,
       theme: "system",
       sidebarWidth: 220,
       mailListWidth: 360,
@@ -95,7 +110,9 @@ export const useSettingsStore = create<SettingsState>()(
       notificationScope: "all" as const,
       mutedAccountIds: [],
       remoteImagesPolicy: "banner" as const,
-      setLocale: (locale) => set({ locale }),
+      customThemes: [] as CustomTheme[],
+      activeCustomThemeId: null,
+      setLocale: (locale) => set({ locale: normalizeLanguage(locale) }),
       setTheme: (theme) => set({ theme }),
       setSidebarWidth: (width) => set({ sidebarWidth: width }),
       setMailListWidth: (width) => set({ mailListWidth: width }),
@@ -135,6 +152,21 @@ export const useSettingsStore = create<SettingsState>()(
             : [...s.mutedAccountIds, accountId],
         })),
       setRemoteImagesPolicy: (policy) => set({ remoteImagesPolicy: policy }),
+      addCustomTheme: (theme) => {
+        const current = get().customThemes;
+        if (current.length >= MAX_CUSTOM_THEMES) return null;
+        const id = createThemeId();
+        // 导入即启用：用户刚选完文件就想看到效果，不必再回下拉框点一次
+        set({ customThemes: [...current, { ...theme, id }], activeCustomThemeId: id });
+        return id;
+      },
+      removeCustomTheme: (id) =>
+        set((s) => ({
+          customThemes: s.customThemes.filter((theme) => theme.id !== id),
+          // 删掉的正好是当前主题时回落到内置主题，否则 :root 上会残留已不存在的配色
+          activeCustomThemeId: s.activeCustomThemeId === id ? null : s.activeCustomThemeId,
+        })),
+      setActiveCustomTheme: (id) => set({ activeCustomThemeId: id }),
     }),
     { name: "swallow-settings",
       // 旧版本可能存着已下线的挡位（60s/120s），这里统一归一到有效挡位，
@@ -146,9 +178,17 @@ export const useSettingsStore = create<SettingsState>()(
           scope: p.notificationScope,
           mutedAccountIds: p.mutedAccountIds,
         });
+        // 主题文件来自外部导入，持久化里可能被手改或残留旧结构，统一洗一遍
+        const customThemes = normalizeCustomThemes(p.customThemes);
+        const activeCustomThemeId =
+          p.activeCustomThemeId && customThemes.some((theme) => theme.id === p.activeCustomThemeId)
+            ? p.activeCustomThemeId
+            : null;
         return {
           ...current,
           ...p,
+          // 已下线的语言码（或手改的乱码）回落默认语言，否则界面整片显示 key
+          locale: normalizeLanguage(p.locale ?? current.locale),
           syncIntervalMs: normalizeSyncInterval(p.syncIntervalMs ?? current.syncIntervalMs),
           // 老版本没有 shortcuts 字段，缺项回落默认，否则快捷键会整体失效且面板显示空白
           shortcuts: normalizeShortcuts(p.shortcuts),
@@ -158,6 +198,8 @@ export const useSettingsStore = create<SettingsState>()(
           mutedAccountIds: policy.mutedAccountIds,
           // 老版本没有远程图片策略，缺项回落 banner（与旧行为一致）
           remoteImagesPolicy: normalizeRemoteImagesPolicy(p.remoteImagesPolicy),
+          customThemes,
+          activeCustomThemeId,
         };
       },
     }

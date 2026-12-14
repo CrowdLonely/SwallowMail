@@ -74,6 +74,28 @@ export interface Attachment {
   size: number;
 }
 
+/** 用户对会议邀请的回复语义，与后端 `send_calendar_rsvp` 的入参取值一一对应。 */
+export type CalendarReply = "accept" | "tentative" | "decline";
+
+/**
+ * 从 `text/calendar` 部件解析出的会议邀请。
+ *
+ * 只在取过正文的邮件上才有值：同步阶段只拿 envelope，看不到 MIME 部件。
+ * 字段与后端 `CalendarInvite` 一一对应，`start_at` / `end_at` 是 RFC3339 字符串。
+ */
+export interface CalendarInvite {
+  uid: string;
+  method: string;
+  summary: string;
+  description: string;
+  location: string;
+  organizer_name: string;
+  organizer_email: string;
+  start_at: string;
+  end_at: string;
+  all_day: boolean;
+  sequence: number;
+}
 export interface MailMessage {
   id: string;
   account_id: string;
@@ -97,6 +119,17 @@ export interface MailMessage {
   snoozed_until: string | null;
   /** 已打的分类标签 ID 列表。纯本地多对多关联，后端查询时统一补齐。 */
   labels: string[];
+  /**
+   * `List-Unsubscribe` 头原文。只有取过正文的邮件才有值（envelope 同步拿不到任意头），
+   * 所以刚同步进来的邮件要先打开一次才会出现退订入口。
+   */
+  list_unsubscribe: string | null;
+  /** `List-Unsubscribe-Post` 头原文，声明 One-Click 能力时才有值。 */
+  list_unsubscribe_post: string | null;
+  /** 邮件携带的会议邀请；为 null 表示没有 `text/calendar` 部件。 */
+  calendar_invite: CalendarInvite | null;
+  /** 用户对该邀请的回复：`accept` / `tentative` / `decline`，空串表示还没回复。 */
+  calendar_reply: string;
 }
 
 export interface ComposeAttachment {
@@ -180,6 +213,83 @@ export interface FolderMapping {
 }
 
 /**
+ * 按账户配置的休假自动回复。
+ *
+ * 只在收件箱的新邮件上生效，且必须落在时间窗内；时间窗两端为空表示不限。
+ * `subject` 里写 `{subject}` 会替换成原邮件主题，留空则用 `Auto: 原主题`。
+ * 后端会追加 `Auto-Submitted: auto-replied` 头（RFC 3834），并做 7 天同发件人去重。
+ */
+export interface AutoReplyConfig {
+  account_id: string;
+  enabled: boolean;
+  subject: string;
+  body: string;
+  /** RFC3339 时间串；为空表示不设起点 */
+  start_at: string | null;
+  /** RFC3339 时间串；为空表示不设终点 */
+  end_at: string | null;
+}
+
+/**
+ * AI 助手配置：全局一份，所有账户共用。
+ *
+ * 只认 OpenAI 兼容协议，因此三个字符串就能覆盖 OpenAI、DeepSeek、Kimi、
+ * Ollama 本地模型等实现；`api_key` 落库前由后端 `PasswordCipher` 加密，
+ * 本地模型不需要 key 时可留空。
+ */
+export interface AiConfig {
+  enabled: boolean;
+  /** 服务地址，可填 `https://api.openai.com`、`.../v1` 或完整 `.../chat/completions` */
+  base_url: string;
+  model: string;
+  api_key: string;
+}
+
+/**
+ * 用户自建的待办事项。纯本地能力：不回写服务器，也不产生任何 IMAP/SMTP 交互。
+ * 可关联一封邮件用于跳回原邮件；`message_subject` 是主题快照，
+ * 邮件被删除或移出本地缓存后，待办仍要能说明「这是哪封邮件的事」。
+ */
+export interface MailTask {
+  id: string;
+  title: string;
+  note: string;
+  /** 到期时间（ISO 字符串）；null 表示不限期。 */
+  due_at: string | null;
+  completed: boolean;
+  /** 关联邮件的本地 ID；null 表示独立任务。 */
+  message_id: string | null;
+  /** 关联邮件主题快照，仅用于展示；空串表示没有关联邮件。 */
+  message_subject: string;
+  created_at: string;
+}
+
+/**
+ * 本地日历事件。与待办同属纯本地能力：不回写服务器，也不产生任何 IMAP/SMTP 交互。
+ * 时间字段一律是 UTC 的 ISO 字符串，展示时再按本机时区换算。
+ */
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  description: string;
+  location: string;
+  start_at: string;
+  end_at: string;
+  /** 全天事件：列表里只显示日期，不显示时分。 */
+  all_day: boolean;
+  /** iCalendar UID，导入导出时用它去重；本地新建时由 id 派生。 */
+  uid: string;
+  /** 原始 RRULE 文本，原样保留不展开；空串表示不重复。 */
+  rrule: string;
+  /** 提前多少分钟提醒；null 表示不提醒。 */
+  reminder_minutes: number | null;
+  /** 来源：local 手动新建 / ics 从文件导入。 */
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
  * 定时发送任务。定时是纯本地能力：应用运行期间由后端每 30 秒检查一次到期任务，
  * 应用未运行时不发送，因此界面上要明确提示这一点。
  */
@@ -208,6 +318,39 @@ export interface Contact {
   address: string;
   /** 出现过的邮件数，越大越靠前。 */
   count: number;
+}
+
+/** 某个账户的 CardDAV 地址簿配置；一个账户至多一份。 */
+export interface CardDavConfig {
+  account_id: string;
+  /** 用户填的地址簿根地址，通常是服务器给出的 `.../addressbooks/<用户名>`。 */
+  base_url: string;
+  /** 已发现到的地址簿集合地址，首次同步后由后端回填，前端不用填。 */
+  book_url: string;
+  username: string;
+  password: string;
+  enabled: boolean;
+  /** 上次同步时间（RFC3339），从未同步过为 null。 */
+  last_sync: string | null;
+}
+
+/** 地址簿里的一条联系人缓存。`href` 是服务器内的资源路径，编辑与删除都靠它定位。 */
+export interface CardDavContact {
+  account_id: string;
+  href: string;
+  uid: string;
+  name: string;
+  address: string;
+  etag: string;
+  updated_at: string;
+}
+
+/** 一次地址簿同步的结果。 */
+export interface CardDavSyncSummary {
+  book_url: string;
+  contacts: number;
+  skipped: number;
+  last_sync: string;
 }
 
 /**
@@ -358,6 +501,20 @@ interface MailState {
    * 与账户 / 文件夹 / 统一收件箱 / 标签视图四者互斥。
    */
   selectedVirtualFolderId: string | null;
+  /** 全部待办事项（全局，不按账户隔离）。 */
+  tasks: MailTask[];
+  /**
+   * 是否处于待办视图。为 true 时左栏换成待办面板，与账户 / 文件夹 /
+   * 统一收件箱 / 标签 / 虚拟文件夹五者互斥；右栏仍显示选中的邮件。
+   */
+  showTasks: boolean;
+  /** 全部日历事件（全局，不按账户隔离），按开始时间升序。 */
+  calendarEvents: CalendarEvent[];
+  /**
+   * 是否处于日历视图。为 true 时左栏换成日历面板，与账户 / 文件夹 /
+   * 统一收件箱 / 标签 / 虚拟文件夹 / 待办六者互斥；右栏仍显示选中的邮件。
+   */
+  showCalendar: boolean;
   loading: boolean;
   syncing: boolean;
   sending: boolean;
@@ -413,7 +570,7 @@ interface MailState {
   loadMessages: (accountId: string, folder: string, limit?: number, offset?: number, append?: boolean, silent?: boolean) => Promise<void>;
   loadUnifiedInbox: (silent?: boolean, extraByAccount?: Record<string, number>) => Promise<void>;
   fetchBody: (account: MailAccount, messageId: string, folderName: string, uid: number) => Promise<MailMessage>;
-  sendMail: (account: MailAccount, from: MailAddress, to: MailAddress[], cc: MailAddress[], bcc: MailAddress[], subject: string, bodyText: string, bodyHtml: string | null, attachments?: ComposeAttachment[], draftId?: string | null) => Promise<void>;
+  sendMail: (account: MailAccount, from: MailAddress, to: MailAddress[], cc: MailAddress[], bcc: MailAddress[], subject: string, bodyText: string, bodyHtml: string | null, attachments?: ComposeAttachment[], draftId?: string | null, requestReadReceipt?: boolean) => Promise<void>;
   /** 撤销尚未到点的发送：取消 SMTP 提交并把内容落回草稿箱。 */
   undoSend: () => void;
   /** 登记一条定时发送任务，返回落库后的任务（含 id 与状态）。 */
@@ -437,6 +594,17 @@ interface MailState {
   toggleRead: (messageId: string, isRead: boolean) => Promise<void>;
   toggleFlagged: (messageId: string, isFlagged: boolean) => Promise<void>;
   snoozeMessage: (messageId: string, until: string | null) => Promise<void>;
+  /**
+   * 提交 RFC 8058 一键退订请求。
+   * 只负责发请求与提示结果，不改本地邮件状态：退订是否生效取决于对方服务器，
+   * 本地无从得知，改状态反而会给出「已退订」的错误印象。
+   */
+  sendOneClickUnsubscribe: (url: string) => Promise<void>;
+  /**
+   * 回复会议邀请。后端按 reply 构造 iTIP REPLY 附件走普通发信链路，
+   * 成功后本地标记回复状态，阅读器据此收起三个按钮。
+   */
+  sendCalendarRsvp: (account: MailAccount, messageId: string, reply: CalendarReply) => Promise<void>;
   deleteMessage: (messageId: string) => Promise<void>;
   searchMessages: (accountId: string | null, query: string) => Promise<void>;
   clearSearch: () => void;
@@ -445,6 +613,7 @@ interface MailState {
   saveAttachment: (account: MailAccount, folderName: string, uid: number, filename: string) => Promise<void>;
   openAttachment: (account: MailAccount, folderName: string, uid: number, filename: string) => Promise<void>;
   saveDraft: (accountId: string, subject: string, sender: string, recipients: string, bcc: string, bodyText: string | null, bodyHtml: string | null, draftId?: string | null, silent?: boolean) => Promise<string>;
+  syncDraftToServer: (draftId: string) => Promise<void>;
   deleteDraft: (draftId: string) => Promise<void>;
   updateAccount: (account: MailAccount) => Promise<void>;
   startAutoSync: (intervalMs?: number) => void;
@@ -475,6 +644,24 @@ interface MailState {
   saveRule: (rule: MailRule) => Promise<void>;
   listRules: (accountId: string) => Promise<MailRule[]>;
   loadContacts: (accountId?: string | null) => Promise<Contact[]>;
+  /** 读某个账户的地址簿配置；未配置返回 null。 */
+  loadCardDavConfig: (accountId: string) => Promise<CardDavConfig | null>;
+  /** 保存地址簿配置；密码由后端加密落库。 */
+  saveCardDavConfig: (config: CardDavConfig) => Promise<boolean>;
+  /** 解绑地址簿，连带清掉该账户的联系人缓存。 */
+  deleteCardDavConfig: (accountId: string) => Promise<boolean>;
+  /** 探测地址簿服务器，返回发现到的地址簿集合地址列表。 */
+  testCardDavConnection: (url: string, username: string, password: string) => Promise<string[]>;
+  /** 立即同步某个账户的地址簿，返回同步结果。 */
+  syncCardDav: (accountId: string) => Promise<CardDavSyncSummary | null>;
+  /** 启动时把所有已启用的地址簿同步一遍；单个失败只记日志，不打扰用户。 */
+  syncAllCardDav: () => Promise<void>;
+  /** 读地址簿联系人缓存；`accountId` 为空时跨账户。 */
+  listCardDavContacts: (accountId?: string | null) => Promise<CardDavContact[]>;
+  /** 新建或更新联系人：先写服务器再落本地，失败时不落库。 */
+  saveCardDavContact: (accountId: string, name: string, address: string, href?: string | null, uid?: string | null) => Promise<CardDavContact | null>;
+  /** 删除联系人：先删服务器再删本地。 */
+  deleteCardDavContact: (accountId: string, href: string) => Promise<boolean>;
   deleteRule: (ruleId: string) => Promise<void>;
   /** 读全部写信模板，失败返回空列表（没有模板只是少了快捷入口）。 */
   loadTemplates: () => Promise<MailTemplate[]>;
@@ -508,6 +695,39 @@ interface MailState {
    * 账户 / 文件夹 / 统一收件箱 / 标签四类状态；`silent` 用于后台轮询刷新。
    */
   selectVirtualFolder: (folderId: string | null, silent?: boolean) => Promise<void>;
+  /** 读全部待办事项到 `tasks`；失败只弹提示，不影响邮件浏览。 */
+  loadTasks: () => Promise<void>;
+  /**
+   * 进入待办视图并加载列表。进入时清空账户 / 文件夹 / 标签 / 虚拟文件夹选择，
+   * 与它们互斥；右栏保留已选邮件，便于对照。
+   */
+  openTasks: () => Promise<void>;
+  /** 新建或修改待办，返回是否成功；失败时已弹 Toast。 */
+  saveTask: (task: MailTask) => Promise<boolean>;
+  /** 切换完成状态（只改一列），失败弹提示。 */
+  setTaskCompleted: (taskId: string, completed: boolean) => Promise<void>;
+  deleteTask: (taskId: string) => Promise<void>;
+  /**
+   * 从待办跳回关联邮件：只读本地缓存，不触发同步。
+   * 本地没有该邮件时提示「已不在本地缓存」并返回 false。
+   */
+  openTaskMessage: (messageId: string) => Promise<boolean>;
+  /** 读全部日历事件到 `calendarEvents`；失败只弹提示，不影响邮件浏览。 */
+  loadCalendarEvents: () => Promise<void>;
+  /**
+   * 进入日历视图并加载列表。与待办一样是全局视图，
+   * 进入时清空账户 / 文件夹 / 标签 / 虚拟文件夹 / 待办选择。
+   */
+  openCalendar: () => Promise<void>;
+  /** 新建或修改日历事件，返回是否成功；失败时已弹 Toast。 */
+  saveCalendarEvent: (event: CalendarEvent) => Promise<boolean>;
+  deleteCalendarEvent: (eventId: string) => Promise<void>;
+  /** 稍后提醒：把提醒推后若干分钟，下一轮提醒检查会再次弹出。 */
+  snoozeCalendarReminder: (eventId: string, minutes?: number) => Promise<void>;
+  /** 从 `.ics` 文件导入事件；用户取消时静默返回。 */
+  importCalendarIcs: () => Promise<void>;
+  /** 导出全部事件到 `.ics` 文件；用户取消时静默返回。 */
+  exportCalendarIcs: () => Promise<void>;
   /** 读全部发件人级远程图片记忆；失败只弹提示，不影响邮件浏览。 */
   loadRemoteImageSenders: () => Promise<void>;
   /** 写入某个发件人的图片策略（allow / block），返回是否成功。 */
@@ -516,6 +736,18 @@ interface MailState {
   clearRemoteImageSender: (address: string) => Promise<void>;
   saveFolderMapping: (accountId: string, mapping: FolderMapping) => Promise<void>;
   getFolderMapping: (accountId: string) => Promise<FolderMapping>;
+  /** 读某账户的休假自动回复配置；未配置返回关闭状态的默认值。 */
+  getAutoReplyConfig: (accountId: string) => Promise<AutoReplyConfig>;
+  /** 保存休假自动回复配置，返回是否成功；失败时已弹 Toast。 */
+  saveAutoReplyConfig: (config: AutoReplyConfig) => Promise<boolean>;
+  /** 读 AI 助手配置；未配置返回关闭且全空的默认值。 */
+  getAiConfig: () => Promise<AiConfig>;
+  /** 保存 AI 助手配置，返回是否成功；失败时已弹 Toast。 */
+  saveAiConfig: (config: AiConfig) => Promise<boolean>;
+  /** 让 AI 生成邮件摘要，返回要点文本；失败抛错由调用方展示。 */
+  aiSummarize: (messageId: string) => Promise<string>;
+  /** 把邮件正文翻译成 `zh` / `en`，返回译文。 */
+  aiTranslate: (messageId: string, target: "zh" | "en") => Promise<string>;
 }
 
 /**
@@ -756,6 +988,10 @@ export const useMailStore = create<MailState>((set, get) => {
   virtualFolders: [],
   remoteImageSenders: [],
   selectedVirtualFolderId: null,
+  tasks: [],
+  showTasks: false,
+  calendarEvents: [],
+  showCalendar: false,
   loading: false,
   syncing: false,
   sending: false,
@@ -783,10 +1019,10 @@ export const useMailStore = create<MailState>((set, get) => {
     }
   },
 
-  setSelectedAccount: (id) => set({ selectedAccountId: id, selectedFolder: null, selectedMail: null, folders: [], messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
-  setSelectedFolder: (name) => set({ selectedFolder: name, selectedMail: null, messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
+  setSelectedAccount: (id) => set({ selectedAccountId: id, selectedFolder: null, selectedMail: null, folders: [], messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, showTasks: false, showCalendar: false, hasMoreMessages: false, hasMoreOnServer: false }),
+  setSelectedFolder: (name) => set({ selectedFolder: name, selectedMail: null, messages: [], searchQuery: "", isUnifiedInbox: false, selectedLabelId: null, selectedVirtualFolderId: null, showTasks: false, showCalendar: false, hasMoreMessages: false, hasMoreOnServer: false }),
   setSelectedMail: (mail) => set({ selectedMail: mail }),
-  setUnifiedInbox: (enabled) => set({ isUnifiedInbox: enabled, selectedAccountId: null, selectedFolder: null, selectedMail: null, messages: [], searchQuery: "", selectedLabelId: null, selectedVirtualFolderId: null, hasMoreMessages: false, hasMoreOnServer: false }),
+  setUnifiedInbox: (enabled) => set({ isUnifiedInbox: enabled, selectedAccountId: null, selectedFolder: null, selectedMail: null, messages: [], searchQuery: "", selectedLabelId: null, selectedVirtualFolderId: null, showTasks: false, showCalendar: false, hasMoreMessages: false, hasMoreOnServer: false }),
 
   loadUnifiedInbox: async (silent = false, extraByAccount = {}) => {
     if (!silent) set({ loading: true, error: null });
@@ -1216,7 +1452,7 @@ export const useMailStore = create<MailState>((set, get) => {
     return msg;
   },
 
-  sendMail: async (account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments, draftId) => {
+  sendMail: async (account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments, draftId, requestReadReceipt) => {
     set({ error: null });
     // 连续发送时前一批立即提交，撤销只作用于最后一封
     commitPendingSend();
@@ -1229,7 +1465,7 @@ export const useMailStore = create<MailState>((set, get) => {
 
     const commit = async () => {
       try {
-        await invoke("send_mail", { account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments: attachmentList });
+        await invoke("send_mail", { account, from, to, cc, bcc, subject, bodyText, bodyHtml, attachments: attachmentList, requestReadReceipt: requestReadReceipt ?? false });
         // 真正发出后原草稿已经没有意义，删掉避免草稿箱里留一条「已发送」的残稿
         if (draftId) {
           void get().deleteDraft(draftId).catch(() => {});
@@ -1366,6 +1602,30 @@ export const useMailStore = create<MailState>((set, get) => {
     }));
   },
 
+  sendOneClickUnsubscribe: async (url) => {
+    try {
+      await invoke("send_one_click_unsubscribe", { url });
+      get().showToast(i18n.t("toast.unsubscribeSent"), "success");
+    } catch (e) {
+      // 退订端点常见 400（链接过期）与网络失败，两者都要让用户看见原因
+      get().showToast(i18n.t("toast.unsubscribeFailed", { error: String(e) }), "error");
+    }
+  },
+
+  sendCalendarRsvp: async (account, messageId, reply) => {
+    try {
+      await invoke("send_calendar_rsvp", { account, messageId, reply });
+      set((s) => ({
+        messages: s.messages.map((m) => (m.id === messageId ? { ...m, calendar_reply: reply } : m)),
+        selectedMail: s.selectedMail?.id === messageId ? { ...s.selectedMail, calendar_reply: reply } : s.selectedMail,
+      }));
+      get().showToast(i18n.t("toast.calendarReplySent"), "success");
+    } catch (e) {
+      // 与退订同口径：失败原因（无组织者、SMTP 拒绝）必须让用户看见
+      get().showToast(i18n.t("toast.calendarReplyFailed", { error: String(e) }), "error");
+    }
+  },
+
   deleteMessage: async (messageId) => {
     const account = findAccountForMessage(messageId);
     const index = get().messages.findIndex((m) => m.id === messageId);
@@ -1477,6 +1737,18 @@ export const useMailStore = create<MailState>((set, get) => {
     } catch (e) {
       set({ error: String(e) });
       throw e;
+    }
+  },
+
+  /**
+   * 把已落库的草稿同步到服务器草稿箱，只由手动保存与关窗保存调用。
+   * 本地保存已成功，同步失败不回滚也不抛出，仅提示用户「服务器那份没存上」。
+   */
+  syncDraftToServer: async (draftId) => {
+    try {
+      await invoke("sync_draft_to_server", { draftId });
+    } catch (e) {
+      get().showToast(i18n.t("compose.draftSyncFailed", { error: String(e) }), "error");
     }
   },
 
@@ -1885,6 +2157,100 @@ export const useMailStore = create<MailState>((set, get) => {
     }
   },
 
+  // 地址簿配置读失败等同于「没配过」：联系人面板显示成未配置状态即可，不弹 Toast 打扰。
+  loadCardDavConfig: async (accountId) => {
+    try {
+      return await invoke<CardDavConfig | null>("get_carddav_config", { accountId });
+    } catch {
+      return null;
+    }
+  },
+
+  saveCardDavConfig: async (config) => {
+    try {
+      await invoke("save_carddav_config", { config });
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  deleteCardDavConfig: async (accountId) => {
+    try {
+      await invoke("delete_carddav_config", { accountId });
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavDeleteFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  // 探测是显式的用户动作，失败必须让用户看到原因（多半是地址或口令填错）。
+  testCardDavConnection: async (url, username, password) => {
+    try {
+      return await invoke<string[]>("test_carddav_connection", { url, username, password });
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavTestFailed", { error: String(e) }), "error");
+      return [];
+    }
+  },
+
+  syncCardDav: async (accountId) => {
+    try {
+      const summary = await invoke<CardDavSyncSummary>("sync_carddav", { accountId });
+      get().showToast(i18n.t("toast.carddavSynced", { count: summary.contacts }), "success");
+      return summary;
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavSyncFailed", { error: String(e) }), "error");
+      return null;
+    }
+  },
+
+  // 启动同步是后台动作：失败只记日志，不弹 Toast，否则没配好地址簿的用户每次启动都被打扰。
+  syncAllCardDav: async () => {
+    try {
+      await invoke("sync_all_carddav");
+    } catch (e) {
+      console.warn("地址簿启动同步失败", e);
+    }
+  },
+
+  listCardDavContacts: async (accountId) => {
+    try {
+      return await invoke<CardDavContact[]>("list_carddav_contacts", {
+        accountId: accountId ?? null,
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  saveCardDavContact: async (accountId, name, address, href, uid) => {
+    try {
+      return await invoke<CardDavContact>("save_carddav_contact", {
+        accountId,
+        href: href ?? null,
+        uid: uid ?? null,
+        name,
+        address,
+      });
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavContactSaveFailed", { error: String(e) }), "error");
+      return null;
+    }
+  },
+
+  deleteCardDavContact: async (accountId, href) => {
+    try {
+      await invoke("delete_carddav_contact", { accountId, href });
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.carddavContactDeleteFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
   deleteRule: async (ruleId) => {
     try {
       await invoke("delete_rule", { ruleId });
@@ -2049,6 +2415,8 @@ export const useMailStore = create<MailState>((set, get) => {
       selectedFolder: null,
       isUnifiedInbox: false,
       selectedVirtualFolderId: null,
+      showTasks: false,
+      showCalendar: false,
       selectedMail: silent ? s.selectedMail : null,
       messages: silent ? s.messages : [],
       searchQuery: silent ? s.searchQuery : "",
@@ -2178,6 +2546,8 @@ export const useMailStore = create<MailState>((set, get) => {
       selectedFolder: null,
       isUnifiedInbox: false,
       selectedLabelId: null,
+      showTasks: false,
+      showCalendar: false,
       selectedMail: silent ? s.selectedMail : null,
       messages: silent ? s.messages : [],
       searchQuery: silent ? s.searchQuery : "",
@@ -2228,6 +2598,217 @@ export const useMailStore = create<MailState>((set, get) => {
       return await invoke<FolderMapping>("get_folder_mapping", { accountId });
     } catch {
       return { sent: null, drafts: null, trash: null, junk: null };
+    }
+  },
+
+  getAutoReplyConfig: async (accountId) => {
+    try {
+      return await invoke<AutoReplyConfig>("get_auto_reply_config", { accountId });
+    } catch {
+      return { account_id: accountId, enabled: false, subject: "", body: "", start_at: null, end_at: null };
+    }
+  },
+
+  saveAutoReplyConfig: async (config) => {
+    try {
+      await invoke("save_auto_reply_config", { config });
+      get().showToast(i18n.t("toast.autoReplySaved"), "success");
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.autoReplySaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  getAiConfig: async () => {
+    try {
+      return await invoke<AiConfig>("get_ai_config");
+    } catch {
+      return { enabled: false, base_url: "", model: "", api_key: "" };
+    }
+  },
+
+  saveAiConfig: async (config) => {
+    try {
+      await invoke("save_ai_config", { config });
+      get().showToast(i18n.t("toast.aiConfigSaved"), "success");
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.aiConfigSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  aiSummarize: async (messageId) => invoke<string>("ai_summarize", { messageId }),
+
+  aiTranslate: async (messageId, target) =>
+    invoke<string>("ai_translate", { messageId, target }),
+
+  loadTasks: async () => {
+    try {
+      const tasks = await invoke<MailTask[]>("list_tasks");
+      set({ tasks });
+    } catch (e) {
+      get().showToast(i18n.t("toast.tasksLoadFailed", { error: String(e) }), "error");
+    }
+  },
+
+  openTasks: async () => {
+    // 待办是全局视图，与账户 / 文件夹 / 统一收件箱 / 标签 / 虚拟文件夹 / 日历互斥；
+    // 保留 selectedMail，让右栏继续显示当前邮件，便于对照任务与邮件内容
+    set((s) => ({
+      showTasks: true,
+      showCalendar: false,
+      selectedAccountId: null,
+      selectedFolder: null,
+      isUnifiedInbox: false,
+      selectedLabelId: null,
+      selectedVirtualFolderId: null,
+      messages: [],
+      searchQuery: "",
+      selectedIds: new Set<string>(),
+      hasMoreMessages: false,
+      hasMoreOnServer: false,
+      error: null,
+      selectedMail: s.selectedMail,
+    }));
+    await get().loadTasks();
+  },
+
+  saveTask: async (task) => {
+    try {
+      await invoke("save_task", { task });
+      await get().loadTasks();
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.taskSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  setTaskCompleted: async (taskId, completed) => {
+    try {
+      await invoke("set_task_completed", { taskId, completed });
+      // 完成后排序会变（已完成沉底），直接重读保证顺序与后端一致
+      await get().loadTasks();
+    } catch (e) {
+      get().showToast(i18n.t("toast.taskSaveFailed", { error: String(e) }), "error");
+    }
+  },
+
+  deleteTask: async (taskId) => {
+    try {
+      await invoke("delete_task", { taskId });
+      await get().loadTasks();
+    } catch (e) {
+      get().showToast(i18n.t("toast.taskDeleteFailed", { error: String(e) }), "error");
+    }
+  },
+
+  openTaskMessage: async (messageId) => {
+    try {
+      const mail = await invoke<MailMessage | null>("get_message", { messageId });
+      if (!mail) {
+        get().showToast(i18n.t("toast.taskMessageMissing"), "info");
+        return false;
+      }
+      set({ selectedMail: mail });
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.taskMessageMissing"), "error");
+      return false;
+    }
+  },
+
+  loadCalendarEvents: async () => {
+    try {
+      const calendarEvents = await invoke<CalendarEvent[]>("list_calendar_events");
+      set({ calendarEvents });
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarLoadFailed", { error: String(e) }), "error");
+    }
+  },
+
+  openCalendar: async () => {
+    // 日历与待办同属全局视图，互斥范围一致；右栏保留当前邮件，便于对照日程与邮件内容
+    set((s) => ({
+      showCalendar: true,
+      showTasks: false,
+      selectedAccountId: null,
+      selectedFolder: null,
+      isUnifiedInbox: false,
+      selectedLabelId: null,
+      selectedVirtualFolderId: null,
+      messages: [],
+      searchQuery: "",
+      selectedIds: new Set<string>(),
+      hasMoreMessages: false,
+      hasMoreOnServer: false,
+      error: null,
+      selectedMail: s.selectedMail,
+    }));
+    await get().loadCalendarEvents();
+  },
+
+  saveCalendarEvent: async (event) => {
+    try {
+      await invoke("save_calendar_event", { event });
+      await get().loadCalendarEvents();
+      return true;
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarSaveFailed", { error: String(e) }), "error");
+      return false;
+    }
+  },
+
+  deleteCalendarEvent: async (eventId) => {
+    try {
+      await invoke("delete_calendar_event", { eventId });
+      await get().loadCalendarEvents();
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarDeleteFailed", { error: String(e) }), "error");
+    }
+  },
+
+  snoozeCalendarReminder: async (eventId, minutes) => {
+    try {
+      await invoke("snooze_calendar_reminder", { eventId, minutes: minutes ?? null });
+      get().showToast(
+        i18n.t("toast.calendarSnoozed", { minutes: minutes ?? 5 }),
+        "success"
+      );
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarSnoozeFailed", { error: String(e) }), "error");
+    }
+  },
+
+  importCalendarIcs: async () => {
+    try {
+      // 用户取消时后端返回 null：既没导入也不该弹「导入了 0 条」的提示
+      const summary = await invoke<{ total: number; imported: number; updated: number } | null>(
+        "import_calendar_ics"
+      );
+      if (!summary) return;
+      await get().loadCalendarEvents();
+      get().showToast(
+        i18n.t("toast.calendarImported", {
+          imported: summary.imported,
+          updated: summary.updated,
+        }),
+        "success"
+      );
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarImportFailed", { error: String(e) }), "error");
+    }
+  },
+
+  exportCalendarIcs: async () => {
+    try {
+      const count = await invoke<number | null>("export_calendar_ics");
+      if (count === null) return;
+      get().showToast(i18n.t("toast.calendarExported", { count }), "success");
+    } catch (e) {
+      get().showToast(i18n.t("toast.calendarExportFailed", { error: String(e) }), "error");
     }
   },
   };

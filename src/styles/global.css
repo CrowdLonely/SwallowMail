@@ -564,6 +564,63 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 /* 星标按钮激活态：图标着色，深色模式下也保持可辨识 */
 .icon-star-active { color: var(--color-star); }
 
+/* 翻译目标下拉：与工具栏按钮同高，避免参差错位 */
+.ai-translate-target {
+  height: var(--control-height);
+  padding: 0 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+/* === AI 摘要 / 译文结果面板 === */
+.ai-result-panel {
+  margin: 12px 24px 0;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  flex-shrink: 0;
+  max-height: 40vh;
+  display: flex;
+  flex-direction: column;
+}
+.ai-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-border);
+}
+.ai-result-title { font-size: 13px; font-weight: 600; color: var(--color-text); }
+.ai-result-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--color-text-secondary);
+  padding: 2px;
+}
+.ai-result-close:hover { color: var(--color-text); }
+.ai-result-close:disabled { cursor: default; opacity: 0.5; }
+/* 结果正文保留换行：摘要按行输出，折叠空白会让要点挤成一团 */
+.ai-result-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ai-result-pending { color: var(--color-text-secondary); }
+.ai-result-error { color: var(--color-danger); }
+
 .mail-reader-header {
   padding: 16px 24px;
   border-bottom: 1px solid var(--color-border);
@@ -848,6 +905,7 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 .compose-actions { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--color-border); }
 .send-btn { padding: 8px 24px; background: var(--color-primary); color: white; border: none; border-radius: 6px; cursor: pointer; }
 .draft-btn, .discard-btn { padding: 8px 16px; background: none; border: 1px solid var(--color-border); border-radius: 6px; cursor: pointer; }
+.receipt-toggle { display: flex; align-items: center; gap: 4px; margin-left: auto; font-size: 12px; color: var(--color-text-secondary); cursor: pointer; user-select: none; }
 
 /* === Mail List Search & Toolbar === */
 .mail-list-search {
@@ -982,6 +1040,32 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   border-bottom: 1px solid var(--color-border);
   background: var(--color-bg-secondary);
 }
+/* 会议邀请卡片：用左侧强调条与正文区分，位置与附件区一致 */
+.calendar-invite {
+  margin: 12px 24px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-primary);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  font-size: 13px;
+}
+.calendar-invite-head { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; color: var(--color-text-secondary); }
+.calendar-invite-summary { margin-top: 6px; font-size: 14px; font-weight: 600; color: var(--color-text); }
+.calendar-invite-time { margin-top: 4px; color: var(--color-text-secondary); }
+.calendar-invite-meta { margin-top: 2px; color: var(--color-text-secondary); }
+.calendar-invite-state { margin-top: 8px; color: var(--color-text-secondary); }
+.calendar-invite-actions { display: flex; gap: 8px; margin-top: 10px; }
+.calendar-invite-actions button {
+  padding: 4px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  cursor: pointer;
+}
+.calendar-invite-actions button:hover:not(:disabled) { border-color: var(--color-primary); color: var(--color-primary); }
+.calendar-invite-actions button:disabled { opacity: 0.6; cursor: default; }
 .attachments-label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 500; color: var(--color-text-secondary); }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .attachment-item {
@@ -1450,6 +1534,20 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 }
 .save-sig-btn:hover { background: var(--color-primary-hover); }
 .settings-hint { font-size: 13px; color: var(--color-text-muted); }
+.settings-hint-error { font-size: 13px; color: var(--color-danger); }
+/* 设置行里的行内操作按钮组：与下拉框同高，避免一行里控件高低不齐 */
+.settings-actions { display: flex; align-items: center; gap: 8px; }
+.settings-action-btn {
+  height: var(--control-height);
+  padding: 0 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-action-btn:hover { background: var(--color-bg-hover); }
 
 /* === 快捷键设置 === */
 /* 键位按钮等宽等距，改键后长度变化（如 Ctrl + Shift + N）不会把行内其他元素挤走 */
@@ -1603,6 +1701,25 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   width: 16px;
   height: 16px;
 }
+
+/* === CardDAV 地址簿面板 === */
+/* 嵌在账户编辑表单里，用上边框与账户凭据分区，避免用户误以为改这里会改账户密码 */
+.carddav-panel {
+  border-top: 1px solid var(--color-border);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.carddav-panel h4 { margin: 0; font-size: 13px; color: var(--color-text); }
+.carddav-panel label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--color-text-secondary); }
+.carddav-panel input { padding: 8px 12px; border: 1px solid var(--color-border); border-radius: 6px; font-size: 14px; background: var(--color-bg); color: var(--color-text); }
+.carddav-panel .checkbox-label { flex-direction: row; align-items: center; }
+.carddav-contact-form { display: flex; gap: 6px; align-items: center; }
+.carddav-contact-form input { flex: 1; }
+.carddav-contact-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.carddav-contact-list li { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.carddav-contact-list li .hint { flex: 1; color: var(--color-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* === Offline Banner === */
 .offline-banner {
@@ -1880,7 +1997,8 @@ body.column-resizing { user-select: none; cursor: col-resize; }
 .virtual-folder-actions button:disabled { opacity: 0.5; }
 
 /* === Folder Mapping Manager === */
-.folder-mapping-manager > select {
+.folder-mapping-manager > select,
+.auto-reply-manager > select {
   width: var(--control-width);
   height: var(--control-height);
   padding: 0 6px;
@@ -1890,6 +2008,15 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   border: 1px solid var(--color-border);
   border-radius: 4px;
 }
+
+/* === Auto Reply Manager === */
+.auto-reply-body-label {
+  display: block;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--color-text);
+}
+.auto-reply-manager .settings-row input[type="checkbox"] { width: 16px; height: 16px; }
 
 /* === Add Account Button === */
 .add-account-btn-footer {
@@ -1905,3 +2032,535 @@ body.column-resizing { user-select: none; cursor: col-resize; }
   text-align: left;
 }
 .add-account-btn-footer:hover { color: var(--color-text); }
+
+/* === Task Panel（待办面板，占用邮件列表栏位） === */
+.task-nav-item {
+  border-top: 1px solid var(--color-border);
+}
+.task-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.task-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.task-panel-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+}
+.task-pending-count {
+  background: var(--color-primary);
+  color: white;
+  border-radius: 10px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.task-new-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  background: var(--color-primary);
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.task-new-btn:hover { opacity: 0.9; }
+
+/* 表单区不参与滚动：新建/编辑时输入框始终可见 */
+.task-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+.task-form input[type="text"],
+.task-form-title,
+.task-form-note {
+  width: 100%;
+  padding: 6px 8px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.task-form-note { resize: vertical; min-height: 44px; }
+.task-form-due {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+.task-form-due input {
+  padding: 4px 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: inherit;
+}
+.task-form-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-form-link-existing {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-form-actions {
+  display: flex;
+  gap: 8px;
+}
+.task-btn,
+.task-btn-primary {
+  padding: 4px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+.task-btn-primary {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: white;
+}
+.task-btn-primary:disabled { opacity: 0.5; cursor: default; }
+
+.task-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.task-empty {
+  padding: 24px 16px;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  line-height: 20px;
+}
+.task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+.task-item.completed { opacity: 0.6; }
+.task-item.completed .task-title { text-decoration: line-through; }
+.task-check {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 50%;
+  background: none;
+  color: var(--color-primary);
+  cursor: pointer;
+}
+.task-check:hover { border-color: var(--color-primary); }
+.task-body {
+  flex: 1;
+  min-width: 0;
+}
+.task-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  word-break: break-word;
+}
+.task-note {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  line-height: 17px;
+  word-break: break-word;
+}
+.task-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.task-due {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+.task-mail-link {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--color-primary);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-mail-link:hover { text-decoration: underline; }
+.task-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.task-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.task-icon-btn:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+/* === Calendar Panel（日历面板，与待办面板同栏位同形态） === */
+.calendar-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.calendar-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.calendar-panel-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 15px;
+}
+.calendar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.calendar-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.calendar-icon-btn:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+.calendar-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border);
+  flex-shrink: 0;
+}
+.calendar-form-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.calendar-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.calendar-day-group {
+  display: flex;
+  flex-direction: column;
+}
+.calendar-day-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 16px;
+  background: var(--color-bg-secondary);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+.calendar-day-header.today { color: var(--color-primary); }
+.calendar-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+.calendar-item.past { opacity: 0.55; }
+.calendar-time {
+  flex-shrink: 0;
+  min-width: 78px;
+  padding-top: 1px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.calendar-location,
+.calendar-reminder {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+/* === 应用锁 === */
+/* 锁屏期间主界面不渲染，这里只需撑满窗口并居中卡片 */
+.app-lock-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-bg);
+  z-index: 200;
+}
+.app-lock-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 280px;
+  padding: 28px 24px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text);
+}
+.app-lock-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-text-muted);
+  text-align: center;
+}
+.app-lock-input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 18px;
+  letter-spacing: 6px;
+  text-align: center;
+}
+.app-lock-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+}
+.app-lock-submit {
+  width: 100%;
+  padding: 8px;
+  border: none;
+  border-radius: 6px;
+  background: var(--color-primary);
+  color: #ffffff;
+  font-size: 14px;
+  cursor: pointer;
+}
+.app-lock-submit:hover {
+  background: var(--color-primary-hover);
+}
+.app-lock-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.app-lock-error {
+  margin: 0;
+  font-size: 13px;
+  color: var(--color-danger);
+}
+/* 状态检查期间的占位：只给底色，避免白屏闪一下 */
+.app-lock-checking {
+  background: var(--color-bg);
+}
+
+/* === 桌面小组件 === */
+/* 小组件与主窗口共用这份样式表，所有规则都以 .widget-window / .widget-shell 为前缀，
+   避免影响主窗口；html.widget-window 由 main.tsx 按窗口 label 挂上 */
+.widget-window,
+.widget-window body {
+  height: 100%;
+  background: var(--color-bg);
+}
+.widget-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+.widget-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--color-bg-secondary);
+  border-bottom: 1px solid var(--color-border);
+  cursor: default;
+}
+.widget-title {
+  font-size: 13px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.widget-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--color-primary);
+  color: #ffffff;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+}
+.widget-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.widget-action:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+.widget-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.widget-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.widget-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 16px;
+  color: var(--color-text-muted);
+  font-size: 13px;
+}
+.widget-error {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--color-danger);
+}
+.widget-list {
+  list-style: none;
+}
+.widget-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 12px;
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--color-border);
+  text-align: left;
+  cursor: pointer;
+}
+.widget-item:hover {
+  background: var(--color-bg-hover);
+}
+.widget-item-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.widget-item-from {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+.widget-item-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+.widget-item-subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}

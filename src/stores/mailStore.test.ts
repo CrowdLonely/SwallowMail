@@ -47,6 +47,10 @@ function message(id: string, accountId: string, date: string, subject: string): 
     attachments: [],
     snoozed_until: null,
     labels: [],
+    list_unsubscribe: null,
+    list_unsubscribe_post: null,
+    calendar_invite: null,
+    calendar_reply: "",
   };
 }
 
@@ -81,6 +85,8 @@ beforeEach(() => {
     virtualFolders: [],
     remoteImageSenders: [],
     selectedVirtualFolderId: null,
+    tasks: [],
+    showTasks: false,
     loading: false,
     syncing: false,
     sending: false,
@@ -592,6 +598,107 @@ describe("虚拟文件夹", () => {
   });
 });
 
+describe("本地待办", () => {
+  const task = {
+    id: "t-1",
+    title: "回复报价单",
+    note: "",
+    due_at: null as string | null,
+    completed: false,
+    message_id: "m-1",
+    message_subject: "关于报价",
+    created_at: "2026-12-01T08:00:00.000Z",
+  };
+
+  it("读取待办后写入全局列表", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_tasks") return [task];
+      return undefined;
+    });
+
+    await useMailStore.getState().loadTasks();
+
+    expect(invokeMock).toHaveBeenCalledWith("list_tasks");
+    expect(useMailStore.getState().tasks).toEqual([task]);
+  });
+
+  it("进入待办视图时清空账户/文件夹/标签/虚拟文件夹，并保留当前邮件供对照", async () => {
+    useMailStore.setState({
+      accounts: [accountA],
+      selectedAccountId: accountA.id,
+      selectedFolder: "INBOX",
+      isUnifiedInbox: true,
+      selectedLabelId: "l-old",
+      selectedVirtualFolderId: "vf-old",
+      selectedMail: message("m-1", accountA.id, "2026-10-20T10:00:00Z", "当前邮件"),
+    });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "list_tasks") return [task];
+      return undefined;
+    });
+
+    await useMailStore.getState().openTasks();
+
+    const state = useMailStore.getState();
+    expect(state.showTasks).toBe(true);
+    expect(state.selectedAccountId).toBeNull();
+    expect(state.selectedFolder).toBeNull();
+    expect(state.isUnifiedInbox).toBe(false);
+    expect(state.selectedLabelId).toBeNull();
+    expect(state.selectedVirtualFolderId).toBeNull();
+    expect(state.tasks.map((t) => t.id)).toEqual(["t-1"]);
+    expect(state.selectedMail?.id).toBe("m-1");
+  });
+
+  it("切回文件夹或标签视图时自动退出待办视图", async () => {
+    useMailStore.setState({ showTasks: true, selectedLabelId: "l-1" });
+
+    useMailStore.getState().setSelectedFolder("INBOX");
+    expect(useMailStore.getState().showTasks).toBe(false);
+
+    useMailStore.setState({ showTasks: true });
+    useMailStore.getState().setSelectedAccount(accountA.id);
+    expect(useMailStore.getState().showTasks).toBe(false);
+  });
+
+  it("保存待办失败时返回 false 且不改列表", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "save_task") throw new Error("标题不能为空");
+      return undefined;
+    });
+
+    const ok = await useMailStore.getState().saveTask(task);
+
+    expect(ok).toBe(false);
+    expect(useMailStore.getState().tasks).toEqual([]);
+  });
+
+  it("跳回关联邮件时本地没有该邮件则提示并返回 false", async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "get_message") return null;
+      return undefined;
+    });
+
+    const opened = await useMailStore.getState().openTaskMessage("m-missing");
+
+    expect(opened).toBe(false);
+    expect(useMailStore.getState().selectedMail).toBeNull();
+  });
+
+  it("跳回关联邮件命中时设为当前选中邮件", async () => {
+    const mail = message("m-1", accountA.id, "2026-10-20T10:00:00Z", "关于报价");
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "get_message") return mail;
+      return undefined;
+    });
+
+    const opened = await useMailStore.getState().openTaskMessage("m-1");
+
+    expect(opened).toBe(true);
+    expect(useMailStore.getState().selectedMail?.id).toBe("m-1");
+  });
+});
+
 describe("发件人级远程图片记忆", () => {
   it("读取后写入全局列表", async () => {
     invokeMock.mockImplementation(async (command: string) => {
@@ -906,6 +1013,20 @@ describe("草稿", () => {
       .getState()
       .saveDraft("acc-a", "手动保存", "[]", "[]", "[]", "正文", null, null);
     expect(useMailStore.getState().toasts).toHaveLength(1);
+  });
+
+  it("手动保存后同步服务器草稿：带草稿 id，失败只提示不抛给调用方", async () => {
+    useMailStore.setState({ toasts: [] });
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "sync_draft_to_server") throw new Error("网络断了");
+      return undefined;
+    });
+
+    // 本地保存已成功，同步失败不能抛异常，否则调用方会以为草稿没存上
+    await expect(useMailStore.getState().syncDraftToServer("draft-1")).resolves.toBeUndefined();
+    expect(invokeMock).toHaveBeenCalledWith("sync_draft_to_server", { draftId: "draft-1" });
+    expect(useMailStore.getState().toasts).toHaveLength(1);
+    expect(useMailStore.getState().toasts[0].message).toContain("网络断了");
   });
 
   it("删除草稿后同时清掉列表与当前选中项", async () => {
@@ -1619,6 +1740,36 @@ describe("批量操作", () => {
     vi.useRealTimers();
   });
 
+  it("勾选已读回执时透传 requestReadReceipt 给后端", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async () => undefined);
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "主题", "正文", null, [], null, true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(invokeMock).toHaveBeenCalledWith(
+      "send_mail",
+      expect.objectContaining({ subject: "主题", requestReadReceipt: true })
+    );
+    vi.useRealTimers();
+  });
+
+  it("未勾选已读回执时发送请求头开关为 false", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(async () => undefined);
+    const from = { name: null, address: accountA.email_address };
+    const to = [{ name: null, address: "b@example.com" }];
+
+    await useMailStore.getState().sendMail(accountA, from, to, [], [], "主题", "正文", null, []);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(invokeMock).toHaveBeenCalledWith(
+      "send_mail",
+      expect.objectContaining({ subject: "主题", requestReadReceipt: false })
+    );
+    vi.useRealTimers();
+  });
+
   it("撤销发送不调用后端 SMTP，并把内容落回草稿", async () => {
     vi.useFakeTimers();
     invokeMock.mockImplementation(async (command: string) => {
@@ -1661,6 +1812,70 @@ describe("批量操作", () => {
     await vi.advanceTimersByTimeAsync(10000);
     expect(invokeMock).not.toHaveBeenCalledWith("send_mail", expect.objectContaining({ subject: "第二封" }));
     vi.useRealTimers();
+  });
+
+  it("一键退订成功后提示已提交，不改动本地邮件状态", async () => {
+    invokeMock.mockResolvedValue(undefined);
+    const target = message("m-1", "acc-a", "2025-01-01T00:00:00Z", "促销");
+    useMailStore.setState({ messages: [target], selectedMail: target, toasts: [] });
+
+    await useMailStore.getState().sendOneClickUnsubscribe("https://example.com/unsub");
+
+    expect(invokeMock).toHaveBeenCalledWith("send_one_click_unsubscribe", {
+      url: "https://example.com/unsub",
+    });
+    const toasts = useMailStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].type).toBe("success");
+    // 退订是否生效取决于对方服务器，本地不能把邮件标成已退订
+    expect(useMailStore.getState().selectedMail).toBe(target);
+    expect(useMailStore.getState().messages).toEqual([target]);
+  });
+
+  it("一键退订失败时弹错误提示并带出后端原因", async () => {
+    invokeMock.mockRejectedValue("退订请求被拒绝，服务器返回状态码 400");
+    useMailStore.setState({ toasts: [] });
+
+    await useMailStore.getState().sendOneClickUnsubscribe("https://example.com/unsub");
+
+    const toasts = useMailStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].type).toBe("error");
+    expect(toasts[0].message).toContain("400");
+  });
+
+  it("会议回复成功后标记本地状态并提示已发送", async () => {
+    invokeMock.mockResolvedValue(undefined);
+    const target = message("m-1", "acc-a", "2025-01-01T00:00:00Z", "会议邀请");
+    useMailStore.setState({ messages: [target], selectedMail: target, toasts: [] });
+
+    await useMailStore.getState().sendCalendarRsvp(accountA, "m-1", "accept");
+
+    expect(invokeMock).toHaveBeenCalledWith("send_calendar_rsvp", {
+      account: accountA,
+      messageId: "m-1",
+      reply: "accept",
+    });
+    const toasts = useMailStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].type).toBe("success");
+    // 回复已发出，本地要标记已回复，否则按钮会一直留在阅读器上
+    expect(useMailStore.getState().selectedMail?.calendar_reply).toBe("accept");
+    expect(useMailStore.getState().messages[0].calendar_reply).toBe("accept");
+  });
+
+  it("会议回复失败时弹错误提示且不改本地回复状态", async () => {
+    invokeMock.mockRejectedValue("该邮件没有会议邀请");
+    const target = message("m-1", "acc-a", "2025-01-01T00:00:00Z", "会议邀请");
+    useMailStore.setState({ messages: [target], selectedMail: target, toasts: [] });
+
+    await useMailStore.getState().sendCalendarRsvp(accountA, "m-1", "decline");
+
+    const toasts = useMailStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].type).toBe("error");
+    expect(toasts[0].message).toContain("没有会议邀请");
+    expect(useMailStore.getState().selectedMail?.calendar_reply).toBe("");
   });
 
   it("撤销窗口结束后真正发送，并删除原草稿", async () => {

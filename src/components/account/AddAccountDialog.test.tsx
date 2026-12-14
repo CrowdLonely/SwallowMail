@@ -518,3 +518,60 @@ describe("自定义账户的登录用户名", () => {
     );
   });
 });
+
+describe("自定义 POP3 账户", () => {
+  const pop3Account = {
+    ...microsoftAccount,
+    id: "acc-pop3",
+    account_type: "pop3",
+    auth_type: "password",
+    refresh_token: null,
+  };
+
+  it("收信走 POP3、发信走 SMTP，两组主机端口分别传给 add_pop3_account", async () => {
+    routeInvoke({
+      get_provider_presets: () => presets,
+      add_pop3_account: () => pop3Account,
+      test_account_connection: () => okTest,
+    });
+    render(<AddAccountDialog onClose={vi.fn()} />);
+
+    fireEvent.click(await screen.findByText("account.pop3"));
+    fireEvent.change(screen.getByLabelText("account.email"), { target: { value: "me@company.com" } });
+    fireEvent.change(screen.getByLabelText("account.password"), { target: { value: "pwd" } });
+    fireEvent.change(screen.getByLabelText("account.pop3Host"), { target: { value: "pop3.company.com" } });
+    fireEvent.change(screen.getByLabelText("account.smtpHost"), { target: { value: "smtp.company.com" } });
+    fireEvent.click(screen.getByText("account.testConnection"));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "add_pop3_account",
+        expect.objectContaining({
+          email: "me@company.com",
+          pop3Host: "pop3.company.com",
+          pop3Port: 995,
+          smtpHost: "smtp.company.com",
+          smtpPort: 465,
+          username: null,
+        })
+      )
+    );
+  });
+
+  it("未填 POP3 服务器时不能发起连接测试，避免拿 IMAP 端口去连 POP3", async () => {
+    routeInvoke({
+      get_provider_presets: () => presets,
+      add_pop3_account: () => pop3Account,
+      test_account_connection: () => okTest,
+    });
+    render(<AddAccountDialog onClose={vi.fn()} />);
+
+    fireEvent.click(await screen.findByText("account.pop3"));
+    fireEvent.change(screen.getByLabelText("account.email"), { target: { value: "me@company.com" } });
+    fireEvent.change(screen.getByLabelText("account.password"), { target: { value: "pwd" } });
+    fireEvent.change(screen.getByLabelText("account.smtpHost"), { target: { value: "smtp.company.com" } });
+
+    const testBtn = screen.getByText("account.testConnection").closest("button") as HTMLButtonElement;
+    expect(testBtn.disabled).toBe(true);
+  });
+});

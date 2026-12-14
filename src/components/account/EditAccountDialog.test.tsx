@@ -7,6 +7,14 @@ const mocks = vi.hoisted(() => ({
   updateAccount: vi.fn(),
   deleteAccount: vi.fn(),
   accounts: [] as MailAccount[],
+  loadCardDavConfig: vi.fn(async () => null),
+  saveCardDavConfig: vi.fn(async () => true),
+  deleteCardDavConfig: vi.fn(async () => true),
+  testCardDavConnection: vi.fn(async () => [] as string[]),
+  syncCardDav: vi.fn(async () => null),
+  listCardDavContacts: vi.fn(async () => []),
+  saveCardDavContact: vi.fn(async () => null),
+  deleteCardDavContact: vi.fn(async () => true),
 }));
 
 vi.mock("react-i18next", () => ({
@@ -18,6 +26,14 @@ vi.mock("../../stores/mailStore", () => ({
       accounts: mocks.accounts,
       updateAccount: mocks.updateAccount,
       deleteAccount: mocks.deleteAccount,
+      loadCardDavConfig: mocks.loadCardDavConfig,
+      saveCardDavConfig: mocks.saveCardDavConfig,
+      deleteCardDavConfig: mocks.deleteCardDavConfig,
+      testCardDavConnection: mocks.testCardDavConnection,
+      syncCardDav: mocks.syncCardDav,
+      listCardDavContacts: mocks.listCardDavContacts,
+      saveCardDavContact: mocks.saveCardDavContact,
+      deleteCardDavContact: mocks.deleteCardDavContact,
     }),
     {
       // handleDelete 里用 getState() 判断账户是否真的被删掉，桩也要提供，否则删除路径会 TypeError
@@ -69,7 +85,8 @@ describe("编辑 OAuth2 账户", () => {
     mocks.accounts = [oauthAccount()];
     render(<EditAccountDialog accountId="acc-outlook" onClose={vi.fn()} />);
 
-    expect(document.querySelector("input[type=password]")).toBeNull();
+    // 账户口令输入框是 .credentials-form 的直接子 label；地址簿口令在 .carddav-panel 里，需排除
+    expect(document.querySelector(".credentials-form > label > input[type=password]")).toBeNull();
     expect(screen.getByText("account.oauthAccountHint")).toBeTruthy();
     // XOAUTH2 的登录身份就是 username，OAuth2 账户必须锁住这个输入框
     const usernameInput = screen.getByDisplayValue("user@outlook.com") as HTMLInputElement;
@@ -96,7 +113,10 @@ describe("编辑 OAuth2 账户", () => {
     mocks.accounts = [passwordAccount()];
     render(<EditAccountDialog accountId="acc-qq" onClose={vi.fn()} />);
 
-    const passwordInput = document.querySelector("input[type=password]") as HTMLInputElement;
+    // 只取账户口令框，地址簿口令框也在页面上但不能算进来
+    const passwordInput = document.querySelector(
+      ".credentials-form > label > input[type=password]"
+    ) as HTMLInputElement;
     expect(passwordInput).not.toBeNull();
     expect(passwordInput.value).toBe("auth-code");
     expect(screen.queryByText("account.oauthAccountHint")).toBeNull();

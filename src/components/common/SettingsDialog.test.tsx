@@ -15,6 +15,11 @@ const settingsMocks = vi.hoisted(() => ({
   mutedAccountIds: [] as string[],
   remoteImagesPolicy: "banner" as string,
   setRemoteImagesPolicy: vi.fn(),
+  addCustomTheme: vi.fn(),
+  removeCustomTheme: vi.fn(),
+  setActiveCustomTheme: vi.fn(),
+  customThemes: [] as { id: string; name: string }[],
+  openDialog: vi.fn(),
   remoteImageSenders: [] as { address: string; policy: string }[],
   clearRemoteImageSender: vi.fn(),
   accounts: [] as { id: string; display_name: string; email_address: string }[],
@@ -39,9 +44,14 @@ const settingsMocks = vi.hoisted(() => ({
   listRules: vi.fn(),
   saveRule: vi.fn(),
   deleteRule: vi.fn(),
+  getAutoReplyConfig: vi.fn(),
+  saveAutoReplyConfig: vi.fn(),
+  getAiConfig: vi.fn(),
+  saveAiConfig: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: settingsMocks.openDialog }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
@@ -64,6 +74,10 @@ vi.mock("../../stores/mailStore", () => ({
     deleteRule: settingsMocks.deleteRule,
     getFolderMapping: vi.fn(),
     saveFolderMapping: vi.fn(),
+    getAutoReplyConfig: settingsMocks.getAutoReplyConfig,
+    saveAutoReplyConfig: settingsMocks.saveAutoReplyConfig,
+    getAiConfig: settingsMocks.getAiConfig,
+    saveAiConfig: settingsMocks.saveAiConfig,
   }),
 }));
 vi.mock("../../stores/settingsStore", () => ({
@@ -98,6 +112,11 @@ vi.mock("../../stores/settingsStore", () => ({
     toggleAccountMuted: settingsMocks.toggleAccountMuted,
     remoteImagesPolicy: settingsMocks.remoteImagesPolicy,
     setRemoteImagesPolicy: settingsMocks.setRemoteImagesPolicy,
+    customThemes: settingsMocks.customThemes,
+    activeCustomThemeId: null,
+    addCustomTheme: settingsMocks.addCustomTheme,
+    removeCustomTheme: settingsMocks.removeCustomTheme,
+    setActiveCustomTheme: settingsMocks.setActiveCustomTheme,
   }),
 }));
 
@@ -109,6 +128,8 @@ const CLIENT_ID_PLACEHOLDER = "00000000-0000-0000-0000-000000000000";
 /** 只认本用例需要的命令，其余命令直接失败，防止静默走到未打桩分支 */
 function routeInvoke(routes: Record<string, (args?: any) => unknown>) {
   invokeMock.mockImplementation(async (cmd: string, args?: any) => {
+    // 设置弹窗一挂载就会问一次小组件开关，与各用例关注点无关，统一给个默认值
+    if (cmd === "get_widget_visible") return false;
     const handler = routes[cmd];
     if (!handler) throw new Error(`unexpected command: ${cmd}`);
     return handler(args);
@@ -131,6 +152,29 @@ beforeEach(() => {
   settingsMocks.virtualFolders = [];
   settingsMocks.remoteImagesPolicy = "banner";
   settingsMocks.remoteImageSenders = [];
+  settingsMocks.customThemes = [];
+  settingsMocks.addCustomTheme.mockReset();
+  settingsMocks.openDialog.mockReset();
+  // 自动回复页挂载即拉配置，未设默认实现时返回 undefined 会让 .then 直接抛错
+  settingsMocks.getAutoReplyConfig.mockReset();
+  settingsMocks.getAutoReplyConfig.mockResolvedValue({
+    account_id: "acc-a",
+    enabled: false,
+    subject: "",
+    body: "",
+    start_at: null,
+    end_at: null,
+  });
+  settingsMocks.saveAutoReplyConfig.mockReset();
+  // AI 设置页同样挂载即拉配置，未设默认实现会让 .then 直接抛错
+  settingsMocks.getAiConfig.mockReset();
+  settingsMocks.getAiConfig.mockResolvedValue({
+    enabled: false,
+    base_url: "",
+    model: "",
+    api_key: "",
+  });
+  settingsMocks.saveAiConfig.mockReset();
   // 规则页挂载即拉列表，未设默认实现时返回 undefined 会让 .then 直接抛错
   settingsMocks.listRules.mockResolvedValue([]);
 });
@@ -456,6 +500,93 @@ describe("虚拟文件夹管理", () => {
   });
 });
 
+describe("自定义主题", () => {
+  async function openAppearanceTab() {
+    render(<SettingsDialog onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText("settings.appearance"));
+  }
+
+  it("导入合法主题文件后交给 store 并提示成功", async () => {
+    settingsMocks.openDialog.mockResolvedValue("C:\\theme.json");
+    routeInvoke({
+      read_theme_file: () =>
+        JSON.stringify({ name: "Solarized", mode: "dark", colors: { bg: "#002B36", text: "#FFF" } }),
+    });
+    settingsMocks.addCustomTheme.mockReturnValue("theme-1");
+    await openAppearanceTab();
+
+    fireEvent.click(screen.getByText("settings.importTheme"));
+
+    await waitFor(() =>
+      expect(settingsMocks.addCustomTheme).toHaveBeenCalledWith({
+        name: "Solarized",
+        mode: "dark",
+        // 三位色值必须在这里就被补成六位，否则同一颜色会在持久化里存成两种写法
+        colors: { bg: "#002b36", text: "#ffffff" },
+      })
+    );
+    expect(await screen.findByText("settings.themeImported")).toBeTruthy();
+  });
+
+  it("非法 JSON 提示具体原因且不写入 store", async () => {
+    settingsMocks.openDialog.mockResolvedValue("C:\\theme.json");
+    routeInvoke({ read_theme_file: () => "{broken" });
+    await openAppearanceTab();
+
+    fireEvent.click(screen.getByText("settings.importTheme"));
+
+    expect(await screen.findByText("settings.themeIssue.invalidJson")).toBeTruthy();
+    expect(settingsMocks.addCustomTheme).not.toHaveBeenCalled();
+  });
+
+  it("读文件失败按机器码区分提示", async () => {
+    settingsMocks.openDialog.mockResolvedValue("C:\\theme.json");
+    routeInvoke({
+      read_theme_file: () => {
+        throw new Error("theme_file_not_found");
+      },
+    });
+    await openAppearanceTab();
+
+    fireEvent.click(screen.getByText("settings.importTheme"));
+
+    expect(await screen.findByText("settings.themeFileNotFound")).toBeTruthy();
+    expect(settingsMocks.addCustomTheme).not.toHaveBeenCalled();
+  });
+
+  it("取消选择文件时什么都不做", async () => {
+    settingsMocks.openDialog.mockResolvedValue(null);
+    routeInvoke({});
+    await openAppearanceTab();
+
+    fireEvent.click(screen.getByText("settings.importTheme"));
+
+    // 只看主题文件读取：弹窗挂载时还会查小组件开关，与本用例无关
+    await waitFor(() => expect(invokeMock).not.toHaveBeenCalledWith("read_theme_file", expect.anything()));
+    expect(settingsMocks.addCustomTheme).not.toHaveBeenCalled();
+  });
+
+  it("选中已导入的主题时调用 setActiveCustomTheme", async () => {
+    settingsMocks.customThemes = [{ id: "theme-1", name: "Solarized" }];
+    await openAppearanceTab();
+
+    const selects = screen.getAllByRole("combobox");
+    // 外观页下拉框顺序：语言、内置主题、自定义主题、视图模式、列表密度
+    fireEvent.change(selects[2], { target: { value: "theme-1" } });
+
+    expect(settingsMocks.setActiveCustomTheme).toHaveBeenCalledWith("theme-1");
+  });
+
+  it("切回内置主题时同时清空自定义主题选择", async () => {
+    await openAppearanceTab();
+
+    fireEvent.change(screen.getAllByRole("combobox")[1], { target: { value: "dark" } });
+
+    // 只改 theme 不清 activeCustomThemeId 的话，下拉框点了不会有任何视觉变化
+    expect(settingsMocks.setActiveCustomTheme).toHaveBeenCalledWith(null);
+  });
+});
+
 describe("远程图片策略设置", () => {
   async function openRemoteImagesTab() {
     render(<SettingsDialog onClose={vi.fn()} />);
@@ -587,5 +718,135 @@ describe("规则管理", () => {
         text.includes("工作")
     );
     expect(summary.textContent).toContain("settings.ruleAction.add-label");
+  });
+});
+
+describe("休假自动回复设置", () => {
+  async function openAutoReplyTab() {
+    settingsMocks.accounts = [{ id: "acc-a", display_name: "A", email_address: "a@example.com" }];
+    render(<SettingsDialog onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText("settings.autoReplyTab"));
+  }
+
+  it("进入页面时回填已保存的开关、正文与时间窗", async () => {
+    const startAt = "2026-03-01T04:00:00.000Z";
+    const endAt = "2026-03-10T12:00:00.000Z";
+    settingsMocks.getAutoReplyConfig.mockResolvedValue({
+      account_id: "acc-a",
+      enabled: true,
+      subject: "已收到：{subject}",
+      body: "我在休假",
+      start_at: startAt,
+      end_at: endAt,
+    });
+    await openAutoReplyTab();
+
+    const checkbox = (await screen.findByRole("checkbox")) as HTMLInputElement;
+    await waitFor(() => expect(checkbox.checked).toBe(true));
+
+    const body = screen.getByPlaceholderText("settings.autoReply.bodyPlaceholder") as HTMLTextAreaElement;
+    await waitFor(() => expect(body.value).toBe("我在休假"));
+
+    const subject = screen.getByPlaceholderText("settings.autoReply.subjectPlaceholder") as HTMLInputElement;
+    expect(subject.value).toBe("已收到：{subject}");
+
+    // datetime-local 只能显示本地时间，回填后按本地时区解析必须还原成同一时刻
+    const timeInputs = screen.getAllByDisplayValue(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/) as HTMLInputElement[];
+    expect(timeInputs).toHaveLength(2);
+    expect(new Date(timeInputs[0].value).getTime()).toBe(new Date(startAt).getTime());
+    expect(new Date(timeInputs[1].value).getTime()).toBe(new Date(endAt).getTime());
+  });
+
+  it("从未配置时按关闭状态展示，不显示上次账户的残留值", async () => {
+    settingsMocks.getAutoReplyConfig.mockResolvedValue({
+      account_id: "acc-a",
+      enabled: false,
+      subject: "",
+      body: "",
+      start_at: null,
+      end_at: null,
+    });
+    await openAutoReplyTab();
+
+    const checkbox = (await screen.findByRole("checkbox")) as HTMLInputElement;
+    await waitFor(() => expect(checkbox.checked).toBe(false));
+    const body = screen.getByPlaceholderText("settings.autoReply.bodyPlaceholder") as HTMLTextAreaElement;
+    expect(body.value).toBe("");
+  });
+
+  it("保存时带上当前账户 id 与填写的内容，时间窗清空即 null", async () => {
+    settingsMocks.getAutoReplyConfig.mockResolvedValue({
+      account_id: "acc-a",
+      enabled: false,
+      subject: "",
+      body: "",
+      start_at: null,
+      end_at: null,
+    });
+    settingsMocks.saveAutoReplyConfig.mockResolvedValue(true);
+    await openAutoReplyTab();
+
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.change(screen.getByPlaceholderText("settings.autoReply.bodyPlaceholder"), {
+      target: { value: "  外出中，回复可能延迟  " },
+    });
+    fireEvent.click(screen.getByText("settings.autoReply.save"));
+
+    expect(settingsMocks.saveAutoReplyConfig).toHaveBeenCalledWith({
+      account_id: "acc-a",
+      enabled: true,
+      subject: "",
+      body: "  外出中，回复可能延迟  ",
+      start_at: null,
+      end_at: null,
+    });
+  });
+});
+
+describe("AI 助手设置", () => {
+  async function openAiTab() {
+    render(<SettingsDialog onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByText("settings.aiTab"));
+  }
+
+  it("进入页面时回填已保存的地址、模型与密钥", async () => {
+    settingsMocks.getAiConfig.mockResolvedValue({
+      enabled: true,
+      base_url: "https://api.deepseek.com",
+      model: "deepseek-chat",
+      api_key: "sk-abc",
+    });
+    await openAiTab();
+
+    const checkbox = (await screen.findByRole("checkbox")) as HTMLInputElement;
+    await waitFor(() => expect(checkbox.checked).toBe(true));
+    expect((screen.getByPlaceholderText("settings.ai.baseUrlPlaceholder") as HTMLInputElement).value)
+      .toBe("https://api.deepseek.com");
+    expect((screen.getByPlaceholderText("settings.ai.modelPlaceholder") as HTMLInputElement).value)
+      .toBe("deepseek-chat");
+    expect((screen.getByPlaceholderText("settings.ai.apiKeyPlaceholder") as HTMLInputElement).value)
+      .toBe("sk-abc");
+  });
+
+  it("保存时提交当前填写的四项配置", async () => {
+    settingsMocks.saveAiConfig.mockResolvedValue(true);
+    await openAiTab();
+
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.change(screen.getByPlaceholderText("settings.ai.baseUrlPlaceholder"), {
+      target: { value: "  http://localhost:11434  " },
+    });
+    fireEvent.change(screen.getByPlaceholderText("settings.ai.modelPlaceholder"), {
+      target: { value: "qwen2.5" },
+    });
+    fireEvent.click(screen.getByText("settings.ai.save"));
+
+    // 地址原样提交，归一化与校验都交给后端，界面不做静默改写
+    expect(settingsMocks.saveAiConfig).toHaveBeenCalledWith({
+      enabled: true,
+      base_url: "  http://localhost:11434  ",
+      model: "qwen2.5",
+      api_key: "",
+    });
   });
 });

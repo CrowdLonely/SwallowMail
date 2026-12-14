@@ -4,8 +4,10 @@ import {
   LuInbox, LuSend, LuFilePen, LuTrash2, LuTriangleAlert, LuArchive,
   LuStar, LuFlame, LuFolder, LuMailOpen, LuRefreshCw, LuPencil,
   LuPlus, LuSettings, LuSquarePen, LuMailPlus, LuChevronDown, LuChevronRight, LuTag, LuFolderOpen,
+  LuListChecks, LuCalendarDays,
 } from "react-icons/lu";
 import { useMailStore, MailFolder, buildFolderTree, flattenFolderTree, type VirtualFolder } from "../../stores/mailStore";
+import { countEventsOnDay, localDateKey } from "../../utils/calendar";
 import { useSettingsStore } from "../../stores/settingsStore";
 
 /**
@@ -68,6 +70,8 @@ export function Sidebar({ onCompose, onSettings, onEditAccount, onAddAccount }: 
     setFolderSubscribed,
     labels, selectedLabelId, selectLabel,
     virtualFolders, selectedVirtualFolderId, selectVirtualFolder,
+    tasks, showTasks, openTasks, loadTasks, storeInitialized,
+    calendarEvents, showCalendar, openCalendar, loadCalendarEvents,
   } = useMailStore();
   const { sidebarWidth } = useSettingsStore();
   const [folderMenu, setFolderMenu] = useState<{
@@ -90,6 +94,27 @@ export function Sidebar({ onCompose, onSettings, onEditAccount, onAddAccount }: 
     () => flattenFolderTree(folderTree, collapsedFolders),
     [folderTree, collapsedFolders]
   );
+
+  /** 未完成的待办数，供侧边栏徽标使用。 */
+  const pendingTaskCount = useMemo(
+    () => tasks.filter((task) => !task.completed).length,
+    [tasks]
+  );
+
+  /** 今天的事件数，供侧边栏日历徽标使用；按本地日期统计，跨时区也不会算错天。 */
+  const todayEventCount = useMemo(
+    () => countEventsOnDay(calendarEvents, localDateKey(new Date().toISOString())),
+    [calendarEvents]
+  );
+
+  // 待办与日历徽标要在打开对应视图之前就准确，因此启动时先读一次列表。
+  // 必须等 init_store 完成后再读：子组件的 effect 先于 App 的 bootstrap 执行，
+  // 直接读会撞上「数据库未初始化」并在启动瞬间弹一条失败 Toast。
+  useEffect(() => {
+    if (!storeInitialized) return;
+    void loadTasks();
+    void loadCalendarEvents();
+  }, [storeInitialized, loadTasks, loadCalendarEvents]);
 
   const toggleFolderCollapsed = (name: string) => {
     setCollapsedFolders((prev) => {
@@ -309,6 +334,28 @@ export function Sidebar({ onCompose, onSettings, onEditAccount, onAddAccount }: 
           ))}
         </div>
       )}
+
+      {/* 待办是纯本地能力，不依赖任何账户，因此放在账户/文件夹区域之外 */}
+      <div
+        className={`unified-inbox-item task-nav-item ${showTasks ? "active" : ""}`}
+        onClick={() => void openTasks()}
+        title={t("sidebar.tasksHint")}
+      >
+        <span className="folder-icon"><LuListChecks size={15} /></span>
+        <span className="folder-name">{t("sidebar.tasks")}</span>
+        {pendingTaskCount > 0 && <span className="unread-badge">{pendingTaskCount}</span>}
+      </div>
+
+      {/* 日历与待办同属纯本地能力，紧挨着放，便于在两个本地视图间切换 */}
+      <div
+        className={`unified-inbox-item ${showCalendar ? "active" : ""}`}
+        onClick={() => void openCalendar()}
+        title={t("sidebar.calendarHint")}
+      >
+        <span className="folder-icon"><LuCalendarDays size={15} /></span>
+        <span className="folder-name">{t("sidebar.calendar")}</span>
+        {todayEventCount > 0 && <span className="unread-badge">{todayEventCount}</span>}
+      </div>
 
       <div className="sidebar-footer">
         {accounts.length > 0 && (

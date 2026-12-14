@@ -292,11 +292,13 @@ describe("草稿自动保存", () => {
   it("关闭前兜底：计时未到点也立即落库，没有待保存内容时不再写库", async () => {
     const save = vi.fn(async (_fields: DraftFields) => {});
     const saver = createDraftAutoSaver(save);
-    await saver.flush(filled);
+    // 没有待保存内容时返回 false，关窗路径据此决定不必再同步服务器草稿
+    await expect(saver.flush(filled)).resolves.toBe(false);
     expect(save).not.toHaveBeenCalled();
 
     saver.schedule(filled);
-    await saver.flush(filled);
+    // 真的写了库才返回 true
+    await expect(saver.flush(filled)).resolves.toBe(true);
     expect(save).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(DRAFT_AUTOSAVE_DELAY_MS);

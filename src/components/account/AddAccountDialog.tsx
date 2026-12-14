@@ -56,7 +56,7 @@ type DeviceCodePoll =
 type PollStatus = "idle" | "waiting" | "slow" | "saving";
 
 /** IMAP/SMTP 分项测试结果，密码流程与设备码流程共用同一套展示 */
-function TestResultRows({ result }: { result: ConnectionTestResult }) {
+function TestResultRows({ result, receivingLabel }: { result: ConnectionTestResult; receivingLabel: string }) {
   const { t } = useTranslation();
   return (
     <div className="connection-test-result">
@@ -64,7 +64,7 @@ function TestResultRows({ result }: { result: ConnectionTestResult }) {
         {result.imap_ok
           ? <LuCircleCheck size={14} />
           : <LuCircleX size={14} />}
-        <span className="test-label">IMAP</span>
+        <span className="test-label">{receivingLabel}</span>
         <span className="test-detail">
           {result.imap_ok
             ? t("account.testFolderCount", { count: result.folder_count })
@@ -98,6 +98,9 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   const [username, setUsername] = useState("");
   const [imapHost, setImapHost] = useState("");
   const [imapPort, setImapPort] = useState("993");
+  /** POP3 收信服务器：与 IMAP 字段各存一份，切换服务商时不会互相覆盖 */
+  const [pop3Host, setPop3Host] = useState("");
+  const [pop3Port, setPop3Port] = useState("995");
   const [smtpHost, setSmtpHost] = useState("");
   const [smtpPort, setSmtpPort] = useState("465");
   const [useSsl, setUseSsl] = useState(true);
@@ -136,7 +139,11 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   }, []);
 
   const isCustom = selectedProvider === "custom";
-  const customValid = !isCustom || (!!imapHost.trim() && !!smtpHost.trim());
+  const isPop3 = selectedProvider === "pop3";
+  const customValid =
+    (!isCustom && !isPop3) ||
+    (isCustom && !!imapHost.trim() && !!smtpHost.trim()) ||
+    (isPop3 && !!pop3Host.trim() && !!smtpHost.trim());
   /** 当前预设对应的 OAuth2 服务商；自定义账户与密码账户为 null */
   const oauthProvider =
     presets.find((p) => p.account_type === selectedProvider)?.oauth_provider ?? null;
@@ -151,6 +158,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         username,
         imapHost.trim(),
         imapPort,
+        pop3Host.trim(),
+        pop3Port,
         smtpHost.trim(),
         smtpPort,
         useSsl ? "1" : "0",
@@ -163,6 +172,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
       username,
       imapHost,
       imapPort,
+      pop3Host,
+      pop3Port,
       smtpHost,
       smtpPort,
       useSsl,
@@ -172,6 +183,20 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   /** 用后端 add_xxx_account 命令构造账户对象：它只拼参数不落库，正好拿来喂给连接测试 */
   const buildAccount = async (): Promise<MailAccount> => {
     const cmd = `add_${selectedProvider}_account`;
+    // POP3 账户的收信与发信是两套协议：POP3 主机端口单独传，SMTP 与 IMAP 账户共用同一组参数
+    if (isPop3) {
+      return await invoke<MailAccount>(cmd, {
+        email,
+        password,
+        displayName: displayName || email,
+        pop3Host: pop3Host.trim(),
+        pop3Port: Number(pop3Port) || 995,
+        smtpHost: smtpHost.trim(),
+        smtpPort: Number(smtpPort) || 465,
+        useSsl,
+        username: username.trim() || null,
+      });
+    }
     return isCustom
       ? await invoke<MailAccount>(cmd, {
           email,
@@ -439,6 +464,9 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
             <button className="provider-btn custom" onClick={() => { setSelectedProvider("custom"); resetOauth(); setStep("credentials"); }}>
               {t("account.custom")}
             </button>
+            <button className="provider-btn custom" onClick={() => { setSelectedProvider("pop3"); resetOauth(); setStep("credentials"); }}>
+              {t("account.pop3")}
+            </button>
           </div>
         )}
 
@@ -465,7 +493,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
               {t("account.displayName")}
               <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} disabled={loading} />
             </label>
-            {isCustom && (
+            {(isCustom || isPop3) && (
               <>
                 <label>
                   {t("account.loginUsername")}
@@ -490,6 +518,23 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
                   {t("account.imapPort")}
                   <input type="number" value={imapPort} onChange={(e) => setImapPort(e.target.value)} disabled={loading} />
                 </label>
+              </>
+            )}
+            {isPop3 && (
+              <>
+                <label>
+                  {t("account.pop3Host")}
+                  <input type="text" value={pop3Host} onChange={(e) => setPop3Host(e.target.value)} placeholder="pop3.example.com" disabled={loading} />
+                </label>
+                <label>
+                  {t("account.pop3Port")}
+                  <input type="number" value={pop3Port} onChange={(e) => setPop3Port(e.target.value)} disabled={loading} />
+                </label>
+                <p className="hint">{t("account.pop3Hint")}</p>
+              </>
+            )}
+            {(isCustom || isPop3) && (
+              <>
                 <label>
                   {t("account.smtpHost")}
                   <input type="text" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.example.com" disabled={loading} />
@@ -505,7 +550,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
               </>
             )}
 
-            {testResult && <TestResultRows result={testResult} />}
+            {testResult && <TestResultRows result={testResult} receivingLabel={isPop3 ? "POP3" : "IMAP"} />}
             {!testPassed && !testResult && (
               <p className="hint">{t("account.testHint")}</p>
             )}
@@ -592,7 +637,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
             {pollStatus === "slow" && <p className="hint">{t("account.oauthSlowDown")}</p>}
             {pollStatus === "saving" && <p className="hint">{t("account.oauthSuccess")}</p>}
 
-            {testResult && <TestResultRows result={testResult} />}
+            {testResult && <TestResultRows result={testResult} receivingLabel="IMAP" />}
             {error && <p className="error">{error}</p>}
 
             <div className="form-actions">

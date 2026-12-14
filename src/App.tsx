@@ -5,14 +5,19 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { Sidebar } from "./components/common/Sidebar";
 import { MailList } from "./components/mail/MailList";
+import { TaskPanel } from "./components/mail/TaskPanel";
+import { CalendarPanel } from "./components/mail/CalendarPanel";
 import { MailReader } from "./components/mail/MailReader";
 import { ComposeWindow, ComposeInitialData } from "./components/compose/ComposeWindow";
 import { ToastContainer } from "./components/common/ToastContainer";
 import { SettingsDialog } from "./components/common/SettingsDialog";
+import { AppLockScreen } from "./components/common/AppLockScreen";
 import { EditAccountDialog } from "./components/account/EditAccountDialog";
 import { AddAccountDialog } from "./components/account/AddAccountDialog";
 import { useMailStore } from "./stores/mailStore";
 import { useSettingsStore } from "./stores/settingsStore";
+import { applyCustomTheme } from "./utils/theme";
+import { useAppLockStore } from "./stores/appLockStore";
 import { bindingMatches, findConflict } from "./utils/shortcuts";
 import i18n from "./i18n";
 
@@ -20,6 +25,8 @@ import i18n from "./i18n";
 const READER_MIN_WIDTH = 320;
 /** 两条分隔条（.column-resizer）占掉的宽度，算可用空间时要扣掉 */
 const RESIZER_TOTAL = 12;
+/** 日历提醒 Toast 的停留时长：比普通提示长，用户才有时间点「稍后提醒」 */
+const CALENDAR_REMINDER_TOAST_MS = 30_000;
 
 /**
  * 系统标题栏由操作系统绘制，高度、最小化/最大化/关闭按钮都是系统原生样式。
@@ -32,7 +39,7 @@ export default function App() {
   const {
     selectedMail, storeInitialized, initStore, loadAccounts,
     startAutoSync, stopAutoSync, toggleRead, deleteMessage,
-    messages, setSelectedMail, accounts,
+    messages, setSelectedMail, accounts, showTasks, showCalendar,
   } = useMailStore();
   const [showCompose, setShowCompose] = useState(false);
   const [composeInitial, setComposeInitial] = useState<ComposeInitialData | null>(null);
@@ -41,10 +48,13 @@ export default function App() {
   const [editAccountId, setEditAccountId] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const {
-    theme, syncIntervalMs, locale, closeToTray,
+    theme, customThemes, activeCustomThemeId,
+    syncIntervalMs, locale, closeToTray,
     sidebarWidth, mailListWidth, setSidebarWidth, setMailListWidth,
     shortcuts,
   } = useSettingsStore();
+  const activeCustomTheme = customThemes.find((item) => item.id === activeCustomThemeId) ?? null;
+  const { status: appLockStatus, refresh: refreshAppLock } = useAppLockStore();
 
   useEffect(() => {
     const root = document.documentElement;
@@ -58,6 +68,16 @@ export default function App() {
       }
     };
 
+    // 自定义主题优先：它自己声明明暗，覆盖内置「明/暗/跟随系统」，
+    // 只声明部分颜色时其余键仍回落到该明暗下的内置调色板
+    if (activeCustomTheme) {
+      applyTheme(activeCustomTheme.mode === "dark");
+      applyCustomTheme(activeCustomTheme);
+      return;
+    }
+    // 切回内置主题必须清掉内联变量，否则上一套自定义颜色会继续生效
+    applyCustomTheme(null);
+
     if (theme === "system") {
       root.classList.remove("light");
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -68,7 +88,7 @@ export default function App() {
     } else {
       applyTheme(theme === "dark");
     }
-  }, [theme]);
+  }, [theme, activeCustomTheme]);
 
   // 设置里的语言切换要真正作用到 i18next
   useEffect(() => {
@@ -93,26 +113,43 @@ export default function App() {
       if (!storeInitialized) {
         await initStore();
       }
-      await loadAccounts();
-      // 旧实现只加载账户列表，不选中任何文件夹，进来看到的是一片空白
-      await useMailStore.getState().openDefaultMailbox();
+      // 锁状态存在数据库里，必须等 initStore 之后才问得到
+      await refreshAppLock();
     };
     bootstrap();
   }, []);
 
+  // 解锁之后才加载账户与邮件：锁着时把数据摆到界面上，等于锁了个寂寞
+  useEffect(() => {
+    if (appLockStatus !== "unlocked") return;
+    const loadMailbox = async () => {
+      await loadAccounts();
+      // 地址簿同步与收信无关，放到后台跑：卡住的地址簿不该拖慢首屏
+      void useMailStore.getState().syncAllCardDav();
+      // 旧实现只加载账户列表，不选中任何文件夹，进来看到的是一片空白
+      await useMailStore.getState().openDefaultMailbox();
+      // 小组件要等解锁后才恢复：锁屏时它会把未读标题直接摆到桌面上
+      void invoke("restore_widget_visibility").catch(() => {});
+    };
+    void loadMailbox();
+  }, [appLockStatus]);
+
   // 同步间隔来自设置；设置变更时重启定时器，而不是永远停在 60s。
   useEffect(() => {
+    if (appLockStatus !== "unlocked") return;
     startAutoSync(syncIntervalMs);
     return () => {
       stopAutoSync();
     };
-  }, [syncIntervalMs]);
+  }, [syncIntervalMs, appLockStatus]);
 
   // IMAP IDLE：服务器推送变化时立即同步；没有 IDLE 的服务器继续靠上面的轮询兜底。
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     listen<{ account_id: string; folder: string }>("imap-idle", (event) => {
+      // 锁屏期间不处理推送：同步会拉数据进内存并刷新列表，锁着时这些都不该发生
+      if (useAppLockStore.getState().status !== "unlocked") return;
       const state = useMailStore.getState();
       const account = state.accounts.find((a) => a.id === event.payload.account_id);
       if (!account || state.syncing) return;
@@ -172,7 +209,64 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     listen("tray-fetch-now", () => {
+      if (useAppLockStore.getState().status !== "unlocked") return;
       void useMailStore.getState().fetchNow();
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // 桌面小组件点邮件：后端已拉起主窗口，这里按 ID 把邮件选进阅读栏。
+  // 与待办「跳回关联邮件」共用同一条按 ID 打开的实现，不重复写一套加载逻辑。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<string>("widget-open-mail", (event) => {
+      if (useAppLockStore.getState().status !== "unlocked") return;
+      void useMailStore.getState().openTaskMessage(event.payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // 日历提醒：后端只负责到点推送事件，系统通知与应用内 Toast 都在这里弹，
+  // 这样文案跟随界面语言，且与「收到新邮件」共用同一套 AUMID 通知逻辑。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ event_id: string; title: string; start_at: string }>("calendar-reminder", (event) => {
+      // 锁屏期间不弹提醒：系统通知会泄露日程标题，Toast 也点不到
+      if (useAppLockStore.getState().status !== "unlocked") return;
+      const state = useMailStore.getState();
+      const body = i18n.t("toast.calendarReminder", { title: event.payload.title });
+      // 通知失败不影响应用内 Toast：Toast 才是「稍后提醒」的唯一入口
+      void invoke("show_new_mail_notification", { title: i18n.t("app.name"), body }).catch(() => {});
+      const toastId = state.showToast(
+        body,
+        "info",
+        {
+          label: i18n.t("calendar.snoozeFive"),
+          onClick: () => {
+            void state.snoozeCalendarReminder(event.payload.event_id, 5);
+            state.dismissToast(toastId);
+          },
+        },
+        CALENDAR_REMINDER_TOAST_MS
+      );
     })
       .then((fn) => {
         if (disposed) fn();
@@ -187,6 +281,8 @@ export default function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // 锁屏时快捷键一律失效：否则 Ctrl+N 之类能在锁屏下面开出写信窗口
+      if (appLockStatus !== "unlocked") return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if ((e.target as HTMLElement).isContentEditable) return;
 
@@ -230,7 +326,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedMail, messages, accounts, shortcuts]);
+  }, [selectedMail, messages, accounts, shortcuts, appLockStatus]);
 
   const handleCompose = (initialData?: ComposeInitialData | null) => {
     // 没有账户时写信窗口既没有发件人也没有 SMTP 配置，直接拦掉并提示先添加账户
@@ -314,6 +410,14 @@ export default function App() {
     setSelectedMail(null);
   }, [selectedMail?.id]);
 
+  // 锁屏与「检查中」都不渲染主界面：前者防止数据外泄，后者避免锁屏一闪而过
+  if (appLockStatus === "locked") {
+    return <AppLockScreen />;
+  }
+  if (appLockStatus === "checking") {
+    return <div className="app-container app-lock-checking" />;
+  }
+
   return (
     <div className="app-container">
       {isOffline && <div className="offline-banner"><LuTriangleAlert size={13} /> {t("app.offline")}</div>}
@@ -325,7 +429,7 @@ export default function App() {
       />
       <div className="main-content">
         <div className="mail-list-panel" style={{ width: mailListWidth }}>
-          <MailList />
+          {showTasks ? <TaskPanel /> : showCalendar ? <CalendarPanel /> : <MailList />}
         </div>
         <div
           className="column-resizer"

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LuX } from "react-icons/lu";
 import { useMailStore, MailAccount } from "../../stores/mailStore";
+import { CardDavPanel } from "./CardDavPanel";
 
 /**
  * 别名输入框按逗号分隔录入，保存时去掉空白与重复项。
@@ -35,6 +36,8 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
 
   /** 微软消费级邮箱只能走 OAuth2，密码字段对它没有意义，也不该让用户误改 */
   const isOAuth2 = existing.auth_type === "oauth2";
+  /** POP3 账户的主机端口存在 imap_host / imap_port 两列里，标签要按类型显示 */
+  const isPop3 = existing.account_type === "pop3";
 
   const handleSave = async () => {
     setError(null);
@@ -80,11 +83,11 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
             <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
           </label>
           <label>
-            {t("account.imapHost")}
+            {isPop3 ? t("account.pop3Host") : t("account.imapHost")}
             <input type="text" value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
           </label>
           <label>
-            {t("account.imapPort")}
+            {isPop3 ? t("account.pop3Port") : t("account.imapPort")}
             <input type="number" value={imapPort} onChange={(e) => setImapPort(Number(e.target.value))} />
           </label>
           <label>
@@ -122,6 +125,8 @@ export function EditAccountDialog({ accountId, onClose }: { accountId: string; o
             />
           </label>
           <p className="hint">{t("account.aliasesHint")}</p>
+          {/* 地址簿配置与账户凭据相互独立：改了账户密码不会连带清空地址簿口令，所以单独成块 */}
+          <CardDavPanel accountId={accountId} />
           {error && <p className="error">{error}</p>}
           <div className="form-actions">
             <button className="danger-btn" onClick={handleDelete}>{t("account.delete")}</button>

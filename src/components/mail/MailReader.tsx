@@ -2,10 +2,11 @@ import { useEffect, useState, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
   LuReply, LuReplyAll, LuForward, LuTrash2, LuMailOpen, LuMail,
-  LuStar, LuFolderInput, LuPrinter, LuPaperclip, LuSearch, LuDownload,
+  LuStar, LuFolderInput, LuPrinter, LuPaperclip, LuSearch, LuDownload, LuMailX, LuCalendar,
+  LuSparkles, LuLanguages, LuX,
 } from "react-icons/lu";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useMailStore, MailMessage, Attachment } from "../../stores/mailStore";
+import { useMailStore, MailMessage, Attachment, CalendarInvite, CalendarReply } from "../../stores/mailStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import {
   remoteImageDecision,
@@ -15,6 +16,7 @@ import {
 } from "../../utils/remoteImages";
 import { ComposeInitialData } from "../compose/ComposeWindow";
 import { printMail } from "../../utils/printMail";
+import { parseUnsubscribe, planUnsubscribeAction } from "../../utils/unsubscribe";
 
 /**
  * 订阅根节点 `.dark` 类的变化，用来判断当前是否深色模式。
@@ -188,6 +190,27 @@ export function stripRemoteImages(html: string): { html: string; blocked: number
   return { html: doc.body.innerHTML, blocked };
 }
 
+/**
+ * 把邀请的起止时间格式成一行展示文本。
+ *
+ * 全天事件只显示日期：iCalendar 对全天事件用纯日期值，后端按本地零点落库，
+ * 所以取本地日期即可，补时分反而会让用户以为会议从零点开始。
+ * 结束按「最后一天」口径：ICS 的 DTEND 是排他上界（次日零点），
+ * 不回退一天会把一天会议显示成跨两天。
+ */
+function formatInviteRange(invite: CalendarInvite, locale: string, allDayLabel: string): string {
+  const start = new Date(invite.start_at);
+  const end = new Date(invite.end_at);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return "";
+  if (invite.all_day) {
+    const lastDay = new Date(end.getTime() - 24 * 60 * 60 * 1000);
+    const startText = start.toLocaleDateString(locale);
+    if (lastDay <= start) return `${startText} ${allDayLabel}`;
+    return `${startText} - ${lastDay.toLocaleDateString(locale)}`;
+  }
+  return `${start.toLocaleString(locale)} - ${end.toLocaleString(locale)}`;
+}
+
 export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialData | null) => void }) {
   const { t, i18n } = useTranslation();
   const {
@@ -195,12 +218,26 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
     fetchBody, loading, toggleRead, toggleFlagged, deleteMessage,
     threadMessages, threadLoading, loadThread, clearThread, saveAttachment, openAttachment,
     moveMessage, remoteImageSenders, setRemoteImageSender, clearRemoteImageSender,
+    sendOneClickUnsubscribe, sendCalendarRsvp, aiSummarize, aiTranslate,
   } = useMailStore();
   const remoteImagesPolicy = useSettingsStore((s) => s.remoteImagesPolicy);
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [showImages, setShowImages] = useState(false);
+  const [rsvpPending, setRsvpPending] = useState<CalendarReply | null>(null);
+  // AI 结果文本；`null` 表示还没有结果，标题由 `aiKind` 决定
+  const [aiPanel, setAiPanel] = useState<string | null>(null);
+  const [aiPending, setAiPending] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  // 最近一次 AI 动作的类型：面板标题、失败提示都据此显示「摘要」还是「译文」
+  const [aiKind, setAiKind] = useState<"summary" | "translate">("summary");
+  // 翻译目标默认取界面语言的「另一种」：中文界面默认译成英文，反之译成中文
+  const [translateTarget, setTranslateTarget] = useState<"zh" | "en">(() =>
+    (i18n.language || "zh").toLowerCase().startsWith("zh") ? "en" : "zh"
+  );
   const isDark = useIsDarkMode();
   const prevSelectedIdRef = useRef<string | null>(null);
+  // 当前展示的邮件 id；异步 AI 请求返回时用它判断结果是否已过期
+  const currentMailIdRef = useRef<string | null>(null);
 
   // 统一收件箱里 selectedAccountId 为 null，必须用邮件自带的 account_id 反查账户，
   // 否则正文不会加载、附件也无法保存。
@@ -223,10 +260,16 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
   // 用 id 变化判断而不是直接看 is_read，否则用户手动标记未读会被立刻又标回已读。
   useEffect(() => {
     if (!selectedMail) return;
+    currentMailIdRef.current = selectedMail.id;
     const switched = prevSelectedIdRef.current !== selectedMail.id;
     prevSelectedIdRef.current = selectedMail.id;
     // 换到另一封邮件时必须重新屏蔽图片，否则「显示图片」的选择会跨邮件继承
     if (switched) setShowImages(false);
+    // AI 结果属于上一封邮件，换邮件后必须清掉，否则会把旧摘要挂到新邮件上
+    if (switched) {
+      setAiPanel(null);
+      setAiError(null);
+    }
     if (switched && !selectedMail.is_read) {
       void toggleRead(selectedMail.id, true);
     }
@@ -263,6 +306,54 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
 
   const handleDelete = () => {
     deleteMessage(selectedMail.id);
+  };
+
+  const unsubscribeTarget = parseUnsubscribe(
+    selectedMail.list_unsubscribe,
+    selectedMail.list_unsubscribe_post
+  );
+  // 头里没带 subject 时用当前语言填一个，避免发出空主题的退订邮件
+  const unsubscribeAction = planUnsubscribeAction(unsubscribeTarget, t("mail.unsubscribe"));
+
+  /**
+   * 三种退订方式的分发：
+   * - One-Click：后端发一次 POST，用户不用去网页
+   * - 普通链接：交给系统浏览器，用户在网页上完成
+   * - mailto：打开写信窗口发退订邮件，主题取头里的 subject
+   */
+  const handleUnsubscribe = () => {
+    if (!unsubscribeAction) return;
+    if (unsubscribeAction.type === "post") {
+      void sendOneClickUnsubscribe(unsubscribeAction.url);
+      return;
+    }
+    if (unsubscribeAction.type === "open") {
+      openUrl(unsubscribeAction.url).catch(() => {
+        window.open(unsubscribeAction.url, "_blank");
+      });
+      return;
+    }
+    onCompose({
+      to: unsubscribeAction.to,
+      cc: "",
+      subject: unsubscribeAction.subject,
+      body: "",
+    });
+  };
+
+  /**
+   * 回复会议邀请：只传语义值，iTIP 报文与收件人由后端决定。
+   * 请求期间禁用三个按钮，避免连点发出多封重复回复。
+   */
+  const handleRsvp = async (reply: CalendarReply) => {
+    const account = accountOf(selectedMail);
+    if (!account) return;
+    setRsvpPending(reply);
+    try {
+      await sendCalendarRsvp(account, selectedMail.id, reply);
+    } finally {
+      setRsvpPending(null);
+    }
   };
 
   const handleReply = () => {
@@ -345,6 +436,33 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
   };
 
   const showThread = threadMessages.length > 1;
+
+  /**
+   * 摘要与翻译共用一个请求状态：两者都走同一条 AI 链路，同时点只会互相覆盖结果。
+   * 失败信息放进面板而不是 Toast：错误文本（如 HTTP 401 的原因）通常较长，
+   * 需要用户能停下来读完再决定去设置里改什么。
+   */
+  const runAiTask = async (kind: "summary" | "translate") => {
+    if (aiPending) return;
+    const targetId = selectedMail.id;
+    setAiPending(true);
+    setAiKind(kind);
+    setAiError(null);
+    setAiPanel(null);
+    try {
+      const text = kind === "summary"
+        ? await aiSummarize(targetId)
+        : await aiTranslate(targetId, translateTarget);
+      // 请求期间用户可能已切到别的邮件：旧结果必须丢弃，否则会挂到新邮件上
+      if (currentMailIdRef.current !== targetId) return;
+      setAiPanel(text);
+    } catch (e) {
+      if (currentMailIdRef.current !== targetId) return;
+      setAiError(String(e));
+    } finally {
+      setAiPending(false);
+    }
+  };
   // 决策链：发件人记忆 > 全局档。always 直接放行，block 拦截且不给入口，
   // banner（默认）拦截并给「显示图片」按钮。
   const senderAddress = remoteImageSenderKey(selectedMail.from);
@@ -401,7 +519,65 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
           )}
         </div>
         <button title={t("mail.print")} onClick={handlePrint}><LuPrinter size={14} /> {t("mail.print")}</button>
+        <button
+          title={t("mail.aiSummary")}
+          disabled={aiPending}
+          onClick={() => void runAiTask("summary")}
+        >
+          <LuSparkles size={14} /> {t("mail.aiSummary")}
+        </button>
+        <button
+          title={t("mail.aiTranslate")}
+          disabled={aiPending}
+          onClick={() => void runAiTask("translate")}
+        >
+          <LuLanguages size={14} /> {t("mail.aiTranslate")}
+        </button>
+        <select
+          className="ai-translate-target"
+          title={t("mail.aiTranslateTarget")}
+          value={translateTarget}
+          onChange={(e) => setTranslateTarget(e.target.value as "zh" | "en")}
+        >
+          <option value="zh">简体中文</option>
+          <option value="en">English</option>
+        </select>
+        {unsubscribeTarget && (
+          <button title={t("mail.unsubscribeHint")} onClick={handleUnsubscribe}>
+            <LuMailX size={14} /> {t("mail.unsubscribe")}
+          </button>
+        )}
       </div>
+
+      {(aiPending || aiError !== null || aiPanel !== null) && (
+        <div className="ai-result-panel">
+          <div className="ai-result-head">
+            <span className="ai-result-title">
+              {aiKind === "summary" ? t("mail.aiResultSummary") : t("mail.aiResultTranslate")}
+            </span>
+            <button
+              className="ai-result-close"
+              title={t("mail.aiClose")}
+              disabled={aiPending}
+              onClick={() => {
+                setAiPanel(null);
+                setAiError(null);
+              }}
+            >
+              <LuX size={13} />
+            </button>
+          </div>
+          {aiPending ? (
+            <div className="ai-result-body ai-result-pending">{t("mail.aiPending")}</div>
+          ) : aiError !== null ? (
+            <div className="ai-result-body ai-result-error">
+              {t("mail.aiFailed", { error: aiError })}
+            </div>
+          ) : (
+            <div className="ai-result-body">{aiPanel}</div>
+          )}
+        </div>
+      )}
 
       {showThread && (
         <div className="mail-thread-header">
@@ -474,6 +650,51 @@ export function MailReader({ onCompose }: { onCompose: (data?: ComposeInitialDat
                     />
                   ))}
                 </div>
+              </div>
+            )}
+
+            {selectedMail.calendar_invite && (
+              <div className="calendar-invite">
+                <div className="calendar-invite-head">
+                  <LuCalendar size={13} /> {t("mail.calendarInvite")}
+                </div>
+                {selectedMail.calendar_invite.summary && (
+                  <div className="calendar-invite-summary">{selectedMail.calendar_invite.summary}</div>
+                )}
+                <div className="calendar-invite-time">
+                  {formatInviteRange(selectedMail.calendar_invite, i18n.language, t("calendar.allDay"))}
+                </div>
+                {selectedMail.calendar_invite.location && (
+                  <div className="calendar-invite-meta">
+                    {t("mail.calendarLocation")}: {selectedMail.calendar_invite.location}
+                  </div>
+                )}
+                {selectedMail.calendar_invite.organizer_email && (
+                  <div className="calendar-invite-meta">
+                    {t("mail.calendarOrganizer")}: {selectedMail.calendar_invite.organizer_name || selectedMail.calendar_invite.organizer_email}
+                  </div>
+                )}
+                {!selectedMail.calendar_invite.organizer_email ? (
+                  <div className="calendar-invite-state">{t("mail.calendarNoOrganizer")}</div>
+                ) : selectedMail.calendar_reply ? (
+                  <div className="calendar-invite-state">
+                    {t("mail.calendarReplied", {
+                      reply: t(`mail.calendarReply_${selectedMail.calendar_reply}`),
+                    })}
+                  </div>
+                ) : (
+                  <div className="calendar-invite-actions">
+                    <button disabled={rsvpPending !== null} onClick={() => void handleRsvp("accept")}>
+                      {t("mail.calendarAccept")}
+                    </button>
+                    <button disabled={rsvpPending !== null} onClick={() => void handleRsvp("tentative")}>
+                      {t("mail.calendarTentative")}
+                    </button>
+                    <button disabled={rsvpPending !== null} onClick={() => void handleRsvp("decline")}>
+                      {t("mail.calendarDecline")}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
