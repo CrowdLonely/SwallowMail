@@ -8,15 +8,19 @@
 //! - **密钥绑定本机**：随机密钥由 Windows DPAPI 保护后存进 `app_meta`，
 //!   旧版编译期密钥写下的 `aes:` / `enc:` 数据在打开数据库时自动迁移。
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::mail::crypto::{self, CryptoError, PasswordCipher, ENCRYPTED_PREFIX, LEGACY_PREFIX};
 use crate::mail::model::{
-    AccountType, Attachment, AuthType, Contact, FolderMapping, MailAccount, MailAddress, MailLabel,
-    MailFolder, MailMessage, MailRule, MailTemplate, RemoteImagePolicy, RemoteImageSender,
-    RuleAction, RuleCondition, RuleField, RuleOperator, ScheduledAttachment, ScheduledMail,
-    ScheduledMailRecord, SpecialUse, VirtualFolder,
+    AccountType, AiConfig, Attachment, AuthType, AutoReplyConfig, CalendarEvent, CalendarInvite,
+    CalendarReminder, CardDavConfig, CardDavContact, Contact, FolderMapping, MailAccount,
+    MailAddress, MailLabel, MailFolder, MailMessage, MailRule, MailTask, MailTemplate,
+    RemoteImagePolicy, RemoteImageSender, RuleAction, RuleCondition, RuleField, RuleOperator,
+    ScheduledAttachment, ScheduledMail, ScheduledMailRecord, SpecialUse, VirtualFolder,
+    WidgetSummary,
 };
 use crate::mail::text::{build_preview, escape_like, normalize_subject, PREVIEW_MAX_CHARS};
 
@@ -44,7 +48,8 @@ pub type StoreResult<T> = Result<T, StoreError>;
 
 /// 所有邮件查询共用的列顺序，必须与 [`message_from_row`] 的下标一一对应。
 const MESSAGE_COLUMNS: &str = "id, uid, subject, sender, recipients, date, is_read, is_flagged, \
-                               has_attachments, preview, body_text, body_html, folder_name, attachments, account_id, bcc, snoozed_until";
+                               has_attachments, preview, body_text, body_html, folder_name, attachments, account_id, bcc, snoozed_until, \
+                               list_unsubscribe, list_unsubscribe_post, calendar_invite, calendar_reply";
 
 /// 带 `m.` 前缀的邮件列清单，供需要 JOIN `folders` 的查询使用（`messages` 必须起别名 `m`）。
 ///
@@ -90,6 +95,34 @@ fn fts_phrase(query: &str) -> String {
     format!("\"{}\"", query.replace('"', "\"\""))
 }
 
+/// 全文索引的建表与触发器 DDL。
+///
+/// 必须集中成一份常量：FTS5 虚拟表不支持 ALTER，老库升级时要整块删掉重建，
+/// 若建表语句在初始化批次与升级路径各写一份，很容易出现「新库四列、升级库三列」。
+/// `attachments` 列存的是附件元数据 JSON，索引它的目的是让附件文件名也能被搜到；
+/// `attachment_text` 存从 PDF / DOCX 抽出来的正文，索引它才能搜到附件里的内容。
+const MESSAGE_FTS_SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, sender, recipients, attachments, attachment_text,
+    content='messages', content_rowid='rowid',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (rowid, subject, sender, recipients, attachments, attachment_text)
+    VALUES (new.rowid, new.subject, new.sender, new.recipients, new.attachments, new.attachment_text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients, attachments, attachment_text)
+    VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients, old.attachments, old.attachment_text);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF subject, sender, recipients, attachments, attachment_text ON messages BEGIN
+    INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients, attachments, attachment_text)
+    VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients, old.attachments, old.attachment_text);
+    INSERT INTO messages_fts (rowid, subject, sender, recipients, attachments, attachment_text)
+    VALUES (new.rowid, new.subject, new.sender, new.recipients, new.attachments, new.attachment_text);
+END;
+";
+
 fn virtual_folder_from_row(row: &Row<'_>) -> rusqlite::Result<VirtualFolder> {
     Ok(VirtualFolder {
         id: row.get(0)?,
@@ -101,6 +134,52 @@ fn virtual_folder_from_row(row: &Row<'_>) -> rusqlite::Result<VirtualFolder> {
         has_attachments_only: row.get::<_, i32>(6)? != 0,
         label_id: row.get(7)?,
         keyword: row.get(8)?,
+    })
+}
+
+/// 待办事项的列顺序，必须与 [`task_from_row`] 的下标一一对应。
+const TASK_COLUMNS: &str = "id, title, note, due_at, completed, message_id, message_subject, \
+                            created_at";
+
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<MailTask> {
+    let due_at: Option<String> = row.get(3)?;
+    let created_at: String = row.get(7)?;
+    Ok(MailTask {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        note: row.get(2)?,
+        due_at: due_at.and_then(|value| value.parse().ok()),
+        completed: row.get::<_, i32>(4)? != 0,
+        message_id: row.get(5)?,
+        message_subject: row.get(6)?,
+        created_at: created_at.parse().unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+/// 日历事件的列顺序，必须与 [`event_from_row`] 的下标一一对应。
+const EVENT_COLUMNS: &str = "id, title, description, location, start_at, end_at, all_day, uid, \
+                             rrule, reminder_minutes, source, created_at, updated_at";
+
+fn event_from_row(row: &Row<'_>) -> rusqlite::Result<CalendarEvent> {
+    let start_at: String = row.get(4)?;
+    let end_at: String = row.get(5)?;
+    let created_at: String = row.get(11)?;
+    let updated_at: String = row.get(12)?;
+    Ok(CalendarEvent {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        description: row.get(2)?,
+        location: row.get(3)?,
+        // 时间列损坏时退回当前时间而不是整表读取失败：一条脏数据不该让日历打不开
+        start_at: start_at.parse().unwrap_or_else(|_| Utc::now()),
+        end_at: end_at.parse().unwrap_or_else(|_| Utc::now()),
+        all_day: row.get::<_, i32>(6)? != 0,
+        uid: row.get(7)?,
+        rrule: row.get(8)?,
+        reminder_minutes: row.get(9)?,
+        source: row.get(10)?,
+        created_at: created_at.parse().unwrap_or_else(|_| Utc::now()),
+        updated_at: updated_at.parse().unwrap_or_else(|_| Utc::now()),
     })
 }
 
@@ -126,6 +205,7 @@ fn parse_account_type(stored: &str) -> AccountType {
         "Gmail" | "gmail" => AccountType::Gmail,
         "Outlook" | "outlook" => AccountType::Outlook,
         "Exchange" | "exchange" => AccountType::Exchange,
+        "Pop3" | "pop3" => AccountType::Pop3,
         _ => AccountType::Imap,
     }
 }
@@ -178,6 +258,25 @@ fn account_from_row(row: &Row<'_>, cipher: &PasswordCipher) -> rusqlite::Result<
     })
 }
 
+/// CardDAV 配置的行映射。密码与账户密码同一套加解密入口，禁止明文落库。
+fn carddav_config_from_row(
+    row: &Row<'_>,
+    cipher: &PasswordCipher,
+) -> rusqlite::Result<CardDavConfig> {
+    let password: String = row.get(4)?;
+    let enabled: i32 = row.get(5)?;
+    let last_sync: Option<String> = row.get(6)?;
+    Ok(CardDavConfig {
+        account_id: row.get(0)?,
+        base_url: row.get(1)?,
+        book_url: row.get(2)?,
+        username: row.get(3)?,
+        password: cipher.decrypt_or_plain(&password),
+        enabled: enabled != 0,
+        last_sync: last_sync.and_then(|value| value.parse().ok()),
+    })
+}
+
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
     let sender: String = row.get(3)?;
     let recipients: String = row.get(4)?;
@@ -185,6 +284,10 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
     let attachments: String = row.get(13)?;
     let bcc: String = row.get(15)?;
     let snoozed_until: Option<String> = row.get(16)?;
+    let list_unsubscribe: Option<String> = row.get(17)?;
+    let list_unsubscribe_post: Option<String> = row.get(18)?;
+    let calendar_invite: Option<String> = row.get(19)?;
+    let calendar_reply: Option<String> = row.get(20)?;
     Ok(MailMessage {
         id: row.get(0)?,
         account_id: row.get(14)?,
@@ -207,6 +310,11 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MailMessage> {
         snoozed_until: snoozed_until.and_then(|value| value.parse().ok()),
         // 标签不在列清单里，查询结束后由 attach_labels 统一补齐
         labels: Vec::new(),
+        list_unsubscribe,
+        list_unsubscribe_post,
+        // 落库时按 JSON 存邀请；解析失败只当没有邀请，不让一条脏数据拖垮整封邮件
+        calendar_invite: calendar_invite.and_then(|value| serde_json::from_str(&value).ok()),
+        calendar_reply: calendar_reply.unwrap_or_default(),
     })
 }
 
@@ -297,6 +405,39 @@ fn rule_from_row(row: &Row<'_>) -> rusqlite::Result<MailRule> {
         enabled: row.get::<_, i32>(7)? != 0,
     })
 }
+
+/// 本地草稿的快照，供「同步到服务器草稿箱」使用。
+///
+/// 一次查询取齐构造报文所需的字段，命令层不必为了拼一封草稿反复回库。
+pub struct DraftSnapshot {
+    pub account_id: String,
+    pub folder_name: String,
+    pub subject: String,
+    /// 发件人，JSON 数组
+    pub sender: String,
+    /// 收件人，JSON 数组
+    pub recipients: String,
+    /// 密送，JSON 数组
+    pub bcc: String,
+    pub body_text: Option<String>,
+    pub body_html: Option<String>,
+    /// 上一次同步到服务器时服务器分配的 UID，0 表示还没同步过
+    pub remote_uid: u32,
+}
+
+/// 自动回复配置在 `app_meta` 里的键名。按账户分键，互不覆盖。
+fn auto_reply_config_key(account_id: &str) -> String {
+    format!("auto_reply_config:{}", account_id)
+}
+
+/// 自动回复去重记录（发件人 → 上次回复时间）在 `app_meta` 里的键名。
+fn auto_reply_log_key(account_id: &str) -> String {
+    format!("auto_reply_log:{}", account_id)
+}
+
+/// AI 助手配置在 `app_meta` 里的键名。全局一份：同一把 key 给所有账户用，
+/// 按账户分份只会让用户把同一个 key 重复填多次。
+const AI_CONFIG_KEY: &str = "ai_config";
 
 pub struct MailStore {
     conn: Connection,
@@ -478,32 +619,18 @@ impl MailStore {
                 attachments TEXT NOT NULL DEFAULT '[]',
                 bcc TEXT NOT NULL DEFAULT '[]',
                 snoozed_until TEXT DEFAULT NULL,
+                attachment_text TEXT NOT NULL DEFAULT '',
+                remote_uid INTEGER NOT NULL DEFAULT 0,
+                list_unsubscribe TEXT DEFAULT NULL,
+                list_unsubscribe_post TEXT DEFAULT NULL,
+                calendar_invite TEXT DEFAULT NULL,
+                calendar_reply TEXT DEFAULT NULL,
                 FOREIGN KEY (account_id) REFERENCES accounts(id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_folder ON messages(account_id, folder_name);
             CREATE INDEX IF NOT EXISTS idx_messages_uid ON messages(account_id, folder_name, uid);
-            -- 全文索引：external content 表，索引数据仍留在 messages 里，只额外存词元表。
-            -- trigram 分词器支持中文子串匹配（unicode61 会把一整段中文当一个词元，搜不到子串）。
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                subject, sender, recipients,
-                content='messages', content_rowid='rowid',
-                tokenize='trigram'
-            );
-            CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts (rowid, subject, sender, recipients)
-                VALUES (new.rowid, new.subject, new.sender, new.recipients);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients)
-                VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients);
-            END;
-            -- 只监听被索引的三列：已读/星标这类高频更新不该触发重新索引
-            CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF subject, sender, recipients ON messages BEGIN
-                INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients)
-                VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients);
-                INSERT INTO messages_fts (rowid, subject, sender, recipients)
-                VALUES (new.rowid, new.subject, new.sender, new.recipients);
-            END;
+            -- 全文索引不在这里建：它的触发器引用 attachments 列，而老库的 messages
+            -- 要先补列才能建触发器，统一放到补列之后的 ensure_message_index 里处理。
             CREATE TABLE IF NOT EXISTS rules (
                 id TEXT PRIMARY KEY,
                 account_id TEXT NOT NULL,
@@ -568,7 +695,94 @@ impl MailStore {
             CREATE TABLE IF NOT EXISTS remote_image_senders (
                 address TEXT PRIMARY KEY,
                 policy TEXT NOT NULL DEFAULT 'allow'
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS mail_tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                due_at TEXT DEFAULT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                message_id TEXT DEFAULT NULL,
+                message_subject TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mail_tasks_completed_due
+                ON mail_tasks(completed, due_at);
+            CREATE TABLE IF NOT EXISTS pending_draft_deletes (
+                account_id TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                remote_uid INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, folder_name, remote_uid)
+            );
+            -- POP3 没有 UID，只有 UIDL 字符串；本地 uid 是自己分配的排序/定位键。
+            -- 这张表就是「本地见过哪些服务器邮件」的唯一依据：
+            -- ignored = 1 表示这封邮件在本地被删过，同步时必须继续跳过，
+            -- 否则 POP3 会把服务器上的原邮件当成新邮件重新拉下来。
+            CREATE TABLE IF NOT EXISTS pop3_messages (
+                account_id TEXT NOT NULL,
+                uidl TEXT NOT NULL,
+                local_uid INTEGER NOT NULL,
+                ignored INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, uidl)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pop3_messages_uid
+                ON pop3_messages(account_id, local_uid);
+            -- CardDAV 地址簿配置：与 accounts 分开存，凭据可以完全不同。
+            -- password 与账户密码走同一套 PasswordCipher 加密，绝不落明文。
+            CREATE TABLE IF NOT EXISTS carddav_accounts (
+                account_id TEXT PRIMARY KEY,
+                base_url TEXT NOT NULL,
+                book_url TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL,
+                password TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync TEXT DEFAULT NULL
+            );
+            -- 地址簿联系人缓存。href 是服务器给的资源地址，跨会话稳定，
+            -- 用它而不是 UID 做主键的一部分：少数服务端不下发 UID。
+            CREATE TABLE IF NOT EXISTS carddav_contacts (
+                account_id TEXT NOT NULL,
+                href TEXT NOT NULL,
+                uid TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL,
+                etag TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (account_id, href)
+            );
+            CREATE INDEX IF NOT EXISTS idx_carddav_contacts_address
+                ON carddav_contacts(account_id, address);
+            -- 本地日历事件：纯本地，导入导出走 .ics，不做 CalDAV 同步。
+            -- uid 是 iCalendar UID，导入时按它去重；本地新建时由 id 派生。
+            CREATE TABLE IF NOT EXISTS calendar_events (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                location TEXT NOT NULL DEFAULT '',
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                all_day INTEGER NOT NULL DEFAULT 0,
+                uid TEXT NOT NULL DEFAULT '',
+                rrule TEXT NOT NULL DEFAULT '',
+                reminder_minutes INTEGER DEFAULT NULL,
+                source TEXT NOT NULL DEFAULT 'local',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_calendar_events_start
+                ON calendar_events(start_at);
+            -- 提醒排期：fire_at 是「应该弹通知的时刻」，由开始时间减去提前分钟数得出。
+            -- last_notified_at 非空即视为已提醒，是去重的唯一依据；
+            -- 稍后提醒会把它清空并把 fire_at 推后，于是还能再命中一次。
+            CREATE TABLE IF NOT EXISTS calendar_reminders (
+                event_id TEXT PRIMARY KEY,
+                fire_at TEXT NOT NULL,
+                last_notified_at TEXT DEFAULT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_calendar_reminders_due
+                ON calendar_reminders(last_notified_at, fire_at);",
         )?;
 
         // 老库补列：先确认列不存在再 ALTER，避免把「列已存在」的真实错误吞掉。
@@ -586,6 +800,44 @@ impl MailStore {
             "messages",
             "snoozed_until",
             "ALTER TABLE messages ADD COLUMN snoozed_until TEXT DEFAULT NULL",
+        )?;
+        self.add_column_if_missing(
+            "messages",
+            "attachment_text",
+            "ALTER TABLE messages ADD COLUMN attachment_text TEXT NOT NULL DEFAULT ''",
+        )?;
+        // 本地草稿（uid = 0）同步到服务器草稿箱后，服务器分配的真实 UID 存在这里；
+        // 同步、删除都靠它认出「服务器上的那一份就是本机这条草稿」。
+        self.add_column_if_missing(
+            "messages",
+            "remote_uid",
+            "ALTER TABLE messages ADD COLUMN remote_uid INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // 退订头只有取正文时才拿得到，老库里的旧邮件补列后保持 NULL（无退订入口），
+        // 重新取一次正文即可补上，不需要回填历史数据。
+        self.add_column_if_missing(
+            "messages",
+            "list_unsubscribe",
+            "ALTER TABLE messages ADD COLUMN list_unsubscribe TEXT DEFAULT NULL",
+        )?;
+        self.add_column_if_missing(
+            "messages",
+            "list_unsubscribe_post",
+            "ALTER TABLE messages ADD COLUMN list_unsubscribe_post TEXT DEFAULT NULL",
+        )?;
+        // 会议邀请与退订头同源：都只在取正文时解析得到，老库补列后为 NULL，
+        // 重新取一次正文即可补上，不回填历史数据。
+        self.add_column_if_missing(
+            "messages",
+            "calendar_invite",
+            "ALTER TABLE messages ADD COLUMN calendar_invite TEXT DEFAULT NULL",
+        )?;
+        // 回复状态是本地记录：服务器侧以已发送文件夹里的回复邮件为准，
+        // 这里只用来在阅读器上标出「已接受 / 已拒绝」。
+        self.add_column_if_missing(
+            "messages",
+            "calendar_reply",
+            "ALTER TABLE messages ADD COLUMN calendar_reply TEXT DEFAULT NULL",
         )?;
         self.add_column_if_missing(
             "accounts",
@@ -630,11 +882,49 @@ impl MailStore {
         Ok(())
     }
 
-    /// 首次创建全文索引时把已有邮件回填进去，之后靠 `app_meta` 标记跳过。
+    /// 建立或升级全文索引，并在需要时把已有邮件回填进去。
+    ///
+    /// 三种情形共用一份 DDL：
+    /// 1. 新库：索引表不存在，建表后回填；
+    /// 2. 老库（三列 / 四列索引，附件正文搜不到）：FTS5 不支持 ALTER，只能整块删表重建再回填；
+    /// 3. 已升级但索引为空：靠 `app_meta` 标记只回填一次。
     ///
     /// 不能靠「FTS 表行数为 0」判断：external content 表的行数来自 `messages`，
     /// 索引空了照样能读出全部行，判不出索引是否已建。
     fn ensure_message_index(&self) -> StoreResult<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // 老库的索引只覆盖 subject/sender/recipients，必须按建表语句里有没有最新的
+        // attachment_text 列来判断，光看 meta 标记会把没升级的库当成已建好。
+        let needs_recreate = match existing.as_deref() {
+            None => true,
+            Some(sql) => !sql.contains("attachment_text"),
+        };
+        if needs_recreate {
+            // 先清掉「已建好」标记：老库的标记本来就是 1，若重建途中进程被杀，
+            // 下次启动会看到「新表 + 标记已建」而跳过回填，索引永远空着、搜索全空。
+            // 标记后置的写法保证崩溃后一定重新回填。
+            self.conn
+                .execute("DELETE FROM app_meta WHERE key = 'messages_fts_built'", [])?;
+            // 触发器是独立对象，删表不会带走它们，必须一并删掉再按新列重建
+            self.conn.execute_batch(
+                "DROP TRIGGER IF EXISTS messages_fts_insert;
+                 DROP TRIGGER IF EXISTS messages_fts_delete;
+                 DROP TRIGGER IF EXISTS messages_fts_update;
+                 DROP TABLE IF EXISTS messages_fts;",
+            )?;
+            self.conn.execute_batch(MESSAGE_FTS_SCHEMA)?;
+            self.conn
+                .execute("INSERT INTO messages_fts (messages_fts) VALUES ('rebuild')", [])?;
+            self.set_meta_string("messages_fts_built", "1")?;
+            return Ok(());
+        }
         if self.get_meta_string("messages_fts_built")?.is_some() {
             return Ok(());
         }
@@ -798,6 +1088,81 @@ impl MailStore {
         Ok(())
     }
 
+    /// 读取某账户的休假自动回复配置；从未配置过时返回关闭状态的默认值。
+    ///
+    /// 配置存 `app_meta` 而不是新建表：一个账户一份 JSON，读写都走已有的键值接口，
+    /// 老库升级不需要任何 DDL。
+    pub fn get_auto_reply_config(&self, account_id: &str) -> StoreResult<AutoReplyConfig> {
+        let key = auto_reply_config_key(account_id);
+        match self.get_meta_string(&key)? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(AutoReplyConfig::new(account_id)),
+        }
+    }
+
+    pub fn save_auto_reply_config(&self, config: &AutoReplyConfig) -> StoreResult<()> {
+        let key = auto_reply_config_key(&config.account_id);
+        let raw = serde_json::to_string(config)?;
+        self.set_meta_string(&key, &raw)
+    }
+
+    /// 查询某个发件人上次被自动回复的时间。
+    pub fn auto_reply_last(&self, account_id: &str, sender: &str) -> StoreResult<Option<DateTime<Utc>>> {
+        let log = self.auto_reply_log(account_id)?;
+        Ok(log.get(&sender.to_ascii_lowercase()).copied())
+    }
+
+    /// 记录一次已回复，并把超出窗口的记录清掉。
+    ///
+    /// 只增不删会让 `app_meta` 里的键值无限膨胀；超出窗口的发件人不会再有判定价值，
+    /// 顺手剪掉即可，也避免长期运行后 JSON 越来越大。
+    pub fn mark_auto_replied(
+        &self,
+        account_id: &str,
+        sender: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        let mut log = self.auto_reply_log(account_id)?;
+        let cutoff = now - Duration::days(crate::mail::auto_reply::DEDUPE_WINDOW_DAYS);
+        log.retain(|_, at| *at >= cutoff);
+        log.insert(sender.to_ascii_lowercase(), now);
+        let key = auto_reply_log_key(account_id);
+        let raw = serde_json::to_string(&log)?;
+        self.set_meta_string(&key, &raw)
+    }
+
+    fn auto_reply_log(&self, account_id: &str) -> StoreResult<HashMap<String, DateTime<Utc>>> {
+        let key = auto_reply_log_key(account_id);
+        match self.get_meta_string(&key)? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    /// 读取 AI 助手配置；从未配置过时返回关闭且全空的默认值。
+    ///
+    /// `api_key` 与账户密码同一套加密入口：落库是密文，读出才解密。
+    /// 空串必须保持空串，否则前端会把「没填 key」显示成一串密文。
+    pub fn get_ai_config(&self) -> StoreResult<AiConfig> {
+        let Some(raw) = self.get_meta_string(AI_CONFIG_KEY)? else {
+            return Ok(AiConfig::default());
+        };
+        let mut config: AiConfig = serde_json::from_str(&raw)?;
+        config.api_key = if config.api_key.is_empty() {
+            String::new()
+        } else {
+            self.cipher.decrypt_or_plain(&config.api_key)
+        };
+        Ok(config)
+    }
+
+    pub fn save_ai_config(&self, config: &AiConfig) -> StoreResult<()> {
+        let mut stored = config.clone();
+        stored.api_key = encrypt_optional_secret(&self.cipher, Some(config.api_key.as_str()));
+        let raw = serde_json::to_string(&stored)?;
+        self.set_meta_string(AI_CONFIG_KEY, &raw)
+    }
+
     pub fn delete_account(&self, account_id: &str) -> StoreResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         // 邮件删除前先清掉它的标签关联，否则关联会指向已不存在的邮件。
@@ -831,6 +1196,11 @@ impl MailStore {
             params![account_id],
         )?;
         tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        // 自动回复配置与去重记录都在 app_meta 里，账户删掉后这些键不会再被读到
+        tx.execute(
+            "DELETE FROM app_meta WHERE key = ?1 OR key = ?2",
+            params![auto_reply_config_key(account_id), auto_reply_log_key(account_id)],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -932,6 +1302,12 @@ impl MailStore {
             "DELETE FROM messages WHERE account_id = ?1 AND folder_name = ?2 AND uid <> 0",
             params![account_id, folder_name],
         )?;
+        // UID 空间已随 UIDVALIDITY 重置，保留下来的本地草稿原先记下的服务器 UID 全部作废；
+        // 不清零的话下次保存会拿旧 UID 去删一封已经不存在的邮件。
+        self.conn.execute(
+            "UPDATE messages SET remote_uid = 0 WHERE account_id = ?1 AND folder_name = ?2",
+            params![account_id, folder_name],
+        )?;
         Ok(removed)
     }
 
@@ -954,18 +1330,80 @@ impl MailStore {
             return Ok(0);
         }
         let tx = self.conn.unchecked_transaction()?;
+        let saved = self.insert_messages_tx(&tx, account_id, folder_name, messages)?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// 把一批 POP3 邮件与它们的 UIDL 记录写进同一个事务。
+    ///
+    /// 两者必须原子：只写邮件不记 UIDL，下次同步会把同一封邮件再拉一遍；
+    /// 只记 UIDL 不写邮件，那封邮件就永远不会出现在列表里。
+    pub fn save_pop3_messages(
+        &self,
+        account_id: &str,
+        folder_name: &str,
+        messages: &[(String, MailMessage)],
+    ) -> StoreResult<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let owned: Vec<MailMessage> = messages.iter().map(|(_, m)| m.clone()).collect();
+        let saved = self.insert_messages_tx(&tx, account_id, folder_name, &owned)?;
+        let created_at = Utc::now().to_rfc3339();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pop3_messages (account_id, uidl, local_uid, ignored, created_at) \
+                 VALUES (?1, ?2, ?3, 0, ?4) \
+                 ON CONFLICT(account_id, uidl) DO UPDATE SET \
+                 local_uid = excluded.local_uid, created_at = excluded.created_at",
+            )?;
+            for (uidl, message) in messages {
+                stmt.execute(params![account_id, uidl, message.uid, created_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// 邮件行的统一写入逻辑，供 IMAP 与 POP3 两条同步链路共用。
+    fn insert_messages_tx(
+        &self,
+        tx: &Connection,
+        account_id: &str,
+        folder_name: &str,
+        messages: &[MailMessage],
+    ) -> StoreResult<usize> {
         let mut saved = 0usize;
+        // 服务器草稿箱里的副本和本机草稿是同一条内容：本机草稿（`uid = 0`）在同步时
+        // 记下了自己 APPEND 出去的服务器 UID，这里跳过这些 UID，否则每同步一次就多一条重复草稿。
+        let claimed_uids: std::collections::HashSet<u32> = {
+            let mut stmt = tx.prepare(
+                "SELECT remote_uid FROM messages WHERE account_id = ?1 AND folder_name = ?2 AND remote_uid > 0",
+            )?;
+            let rows = stmt.query_map(params![account_id, folder_name], |row| row.get::<_, u32>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<u32>>>()?
+        };
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT OR IGNORE INTO messages (id, account_id, folder_name, uid, subject, sender, recipients, date, is_read, is_flagged, has_attachments, preview, body_text, body_html)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    "INSERT OR IGNORE INTO messages (id, account_id, folder_name, uid, subject, sender, recipients, date, is_read, is_flagged, has_attachments, preview, body_text, body_html, list_unsubscribe, list_unsubscribe_post, calendar_invite)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 )
                 ?;
             for message in messages {
+                if claimed_uids.contains(&message.uid) {
+                    continue;
+                }
                 let sender = serde_json::to_string(&message.from).unwrap_or_default();
                 let recipients = serde_json::to_string(&message.to).unwrap_or_default();
                 let date = message.date.map(|value| value.to_rfc3339());
+                // 邀请是结构化数据，按 JSON 落库；`None` 直接写 NULL，与「没有邀请」同义
+                let calendar_invite = message
+                    .calendar_invite
+                    .as_ref()
+                    .and_then(|invite| serde_json::to_string(invite).ok());
                 let changed = stmt.execute(params![
                     message.id,
                     account_id,
@@ -981,13 +1419,15 @@ impl MailStore {
                     message.preview,
                     message.body_text,
                     message.body_html,
+                    message.list_unsubscribe,
+                    message.list_unsubscribe_post,
+                    calendar_invite,
                 ])?;
                 if changed > 0 {
                     saved += 1;
                 }
             }
         }
-        tx.commit()?;
         Ok(saved)
     }
 
@@ -1110,15 +1550,33 @@ impl MailStore {
         preview: &str,
         has_attachments: bool,
         attachments: &[Attachment],
+        attachment_text: &str,
+        list_unsubscribe: Option<&str>,
+        list_unsubscribe_post: Option<&str>,
+        calendar_invite: Option<&CalendarInvite>,
     ) -> StoreResult<()> {
         let attachments_json =
             serde_json::to_string(attachments).unwrap_or_else(|_| "[]".to_string());
+        let calendar_invite_json = calendar_invite
+            .and_then(|invite| serde_json::to_string(invite).ok());
         self.conn
             .execute(
-                "UPDATE messages SET body_text = ?1, body_html = ?2, preview = ?3, has_attachments = ?4, attachments = ?5 WHERE id = ?6",
-                params![body_text, body_html, preview, has_attachments as i32, attachments_json, message_id],
+                "UPDATE messages SET body_text = ?1, body_html = ?2, preview = ?3, has_attachments = ?4, attachments = ?5, attachment_text = ?6, list_unsubscribe = ?7, list_unsubscribe_post = ?8, calendar_invite = ?9 WHERE id = ?10",
+                params![body_text, body_html, preview, has_attachments as i32, attachments_json, attachment_text, list_unsubscribe, list_unsubscribe_post, calendar_invite_json, message_id],
             )
             ?;
+        Ok(())
+    }
+
+    /// 记录用户对会议邀请的回复结果（`accept` / `tentative` / `decline`）。
+    ///
+    /// 只写本地状态：回复邮件本身已经通过 SMTP 发出并归档到已发送，
+    /// 这里标记只为让阅读器不必重复展示「尚未回复」的按钮。
+    pub fn set_calendar_reply(&self, message_id: &str, reply: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET calendar_reply = ?1 WHERE id = ?2",
+            params![reply, message_id],
+        )?;
         Ok(())
     }
 
@@ -1239,10 +1697,13 @@ impl MailStore {
     ) -> StoreResult<Vec<MailMessage>> {
         // 转义 `%` / `_`：否则搜索 "100%" 会退化成通配符，用户也搜不到字面量百分号。
         let pattern = format!("%{}%", escape_like(query));
+        // 一两个字的查询在 trigram 索引里没有词元，只能扫表；附件元数据 JSON 与抽取出来的
+        // 附件正文一起扫，否则「搜两字附件名 / 两字附件内容」在短查询路径上永远搜不到。
         let sql = format!(
             "SELECT {} FROM messages \
              WHERE (?1 IS NULL OR account_id = ?1) \
-             AND (subject LIKE ?2 ESCAPE '\\' OR sender LIKE ?2 ESCAPE '\\' OR recipients LIKE ?2 ESCAPE '\\') \
+             AND (subject LIKE ?2 ESCAPE '\\' OR sender LIKE ?2 ESCAPE '\\' OR recipients LIKE ?2 ESCAPE '\\' \
+                  OR attachments LIKE ?2 ESCAPE '\\' OR attachment_text LIKE ?2 ESCAPE '\\') \
              ORDER BY date DESC LIMIT ?3",
             MESSAGE_COLUMNS
         );
@@ -1253,6 +1714,10 @@ impl MailStore {
     ///
     /// `account_id` 为 `None` 时扫描全部账户；扫描范围按日期倒序截断到 `SCAN_LIMIT` 封，
     /// 避免邮箱里有几万封邮件时每次补全都全表扫一遍。
+    ///
+    /// 已配置 CardDAV 地址簿的账户会额外并入地址簿里的联系人，并让它们排在前面：
+    /// 用户亲手存进地址簿的人比「只通过一次信」的地址更该出现在补全里，
+    /// 否则默认 `limit` 一截断，地址簿里没通过信的人就永远补不出来。
     pub fn list_contacts(&self, account_id: Option<&str>, limit: u32) -> StoreResult<Vec<Contact>> {
         const SCAN_LIMIT: u32 = 2000;
         let mut stmt = self.conn.prepare(
@@ -1298,9 +1763,68 @@ impl MailStore {
         }
 
         let mut list: Vec<Contact> = contacts.into_values().collect();
+        // 地址簿联系人的「权重」取历史邮件聚合出的最大计数 +1：
+        // 既保证它们排在纯邮件联系人前面，又不用引入一个凭空的巨大常数
+        // （常数太大会让地址簿内部失去按信件往来排序的意义）。
+        let address_book_weight = list.iter().map(|c| c.count).max().unwrap_or(0) + 1;
+        let book_contacts = self.carddav_contacts_as_contacts(account_id)?;
+        for (key, mut contact) in book_contacts {
+            contact.count = address_book_weight;
+            // 地址簿是用户显式维护的数据，与历史聚合结果冲突时以地址簿的名字为准
+            match list.iter_mut().find(|existing| existing.address.to_lowercase() == key) {
+                Some(existing) => {
+                    existing.count = existing.count.max(address_book_weight);
+                    if contact.name.is_some() {
+                        existing.name = contact.name;
+                    }
+                }
+                None => list.push(contact),
+            }
+        }
         list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.address.cmp(&b.address)));
         list.truncate(limit as usize);
         Ok(list)
+    }
+
+    /// 把地址簿缓存转成补全用的联系人，按小写地址为键。
+    ///
+    /// `account_id` 为 `None` 时跨账户取全部：跨账户写信时补全不该只认识当前账户的地址簿。
+    fn carddav_contacts_as_contacts(
+        &self,
+        account_id: Option<&str>,
+    ) -> StoreResult<std::collections::HashMap<String, Contact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, address FROM carddav_contacts \
+             WHERE (?1 IS NULL OR account_id = ?1)",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            let name: String = row.get(0)?;
+            let address: String = row.get(1)?;
+            Ok((name, address))
+        })?;
+        let mut map: std::collections::HashMap<String, Contact> = std::collections::HashMap::new();
+        for row in rows {
+            let (name, address) = row?;
+            let trimmed = address.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_lowercase();
+            let display_name = {
+                let name = name.trim();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                }
+            };
+            map.entry(key).or_insert_with(|| Contact {
+                name: display_name,
+                address: trimmed.to_string(),
+                count: 0,
+            });
+        }
+        Ok(map)
     }
 
     pub fn get_thread_messages(
@@ -1403,6 +1927,352 @@ impl MailStore {
         Ok(id)
     }
 
+    /// 取草稿快照，供同步到服务器草稿箱使用；只认 `uid = 0` 的本地草稿。
+    pub fn get_draft_snapshot(&self, draft_id: &str) -> StoreResult<Option<DraftSnapshot>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT account_id, folder_name, subject, sender, recipients, bcc, body_text, body_html, remote_uid \
+                 FROM messages WHERE id = ?1 AND uid = 0",
+                params![draft_id],
+                |row| {
+                    Ok(DraftSnapshot {
+                        account_id: row.get(0)?,
+                        folder_name: row.get(1)?,
+                        subject: row.get(2)?,
+                        sender: row.get(3)?,
+                        recipients: row.get(4)?,
+                        bcc: row.get(5)?,
+                        body_text: row.get(6)?,
+                        body_html: row.get(7)?,
+                        remote_uid: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// 记录本机草稿在服务器草稿箱里对应的 UID；传 `0` 表示清除。
+    pub fn set_draft_remote_uid(&self, draft_id: &str, remote_uid: u32) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET remote_uid = ?1 WHERE id = ?2 AND uid = 0",
+            params![remote_uid, draft_id],
+        )?;
+        Ok(())
+    }
+
+    /// 记下「服务器上还有一份草稿没能删掉」，等下次同步该文件夹时重试。
+    ///
+    /// 丢弃草稿时本地记录已经删除，服务器副本的 UID 只存在这里；不记的话那份副本
+    /// 会在下次同步时以「新邮件」身份重新出现。主键含 UID，重复失败不会累积多条。
+    pub fn add_pending_draft_delete(
+        &self,
+        account_id: &str,
+        folder_name: &str,
+        remote_uid: u32,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO pending_draft_deletes (account_id, folder_name, remote_uid, created_at) \
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, folder_name, remote_uid) DO UPDATE SET created_at = excluded.created_at",
+            params![account_id, folder_name, remote_uid, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 取出该账户待清理的服务器草稿 UID，按文件夹分组使用。
+    pub fn list_pending_draft_deletes(&self, account_id: &str) -> StoreResult<Vec<(String, u32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT folder_name, remote_uid FROM pending_draft_deletes WHERE account_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 服务器副本删除成功后清掉待清理记录。
+    pub fn remove_pending_draft_delete(
+        &self,
+        account_id: &str,
+        folder_name: &str,
+        remote_uid: u32,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM pending_draft_deletes \
+             WHERE account_id = ?1 AND folder_name = ?2 AND remote_uid = ?3",
+            params![account_id, folder_name, remote_uid],
+        )?;
+        Ok(())
+    }
+
+    /// 按服务器 UID 删除本地缓存的那封邮件。
+    ///
+    /// 只用于「丢弃的草稿在断网期间被同步复活」的收尾：服务器副本删掉后，
+    /// 本地那条 uid > 0 的记录也要一并消失，否则用户仍能在列表里看到它。
+    pub fn delete_message_by_uid(
+        &self,
+        account_id: &str,
+        folder_name: &str,
+        uid: u32,
+    ) -> StoreResult<()> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND folder_name = ?2 AND uid = ?3",
+                params![account_id, folder_name, uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            self.delete_message(&id)?;
+        }
+        Ok(())
+    }
+
+    /// 该账户「本地已见过」的全部服务器 UIDL，作为 POP3 同步的跳过集合。
+    ///
+    /// 包含 `ignored = 1` 的记录：本地删过的邮件服务器上仍然存在，
+    /// 不跳过就会在下次同步时被当成新邮件重新拉回来。
+    pub fn seen_pop3_uidls(&self, account_id: &str) -> StoreResult<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT uidl FROM pop3_messages WHERE account_id = ?1")?;
+        let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+    }
+
+    /// 记录一封已下载的 POP3 邮件。主键含 UIDL，重复记录只刷新不产生多行。
+    ///
+    /// 只供单测使用：生产路径一律走 `save_pop3_messages`，邮件与 UIDL 必须同事务落库。
+    #[cfg(test)]
+    pub fn record_pop3_message(
+        &self,
+        account_id: &str,
+        uidl: &str,
+        local_uid: u32,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO pop3_messages (account_id, uidl, local_uid, ignored, created_at) \
+             VALUES (?1, ?2, ?3, 0, ?4) \
+             ON CONFLICT(account_id, uidl) DO UPDATE SET \
+             local_uid = excluded.local_uid, created_at = excluded.created_at",
+            params![account_id, uidl, local_uid, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 本地删除 POP3 邮件后标记对应 UIDL，阻止下次同步把服务器原邮件重新拉回。
+    ///
+    /// 按 `local_uid` 定位：删除入口只拿得到本地邮件 ID，而 `messages` 表里
+    /// POP3 邮件的 `uid` 就是这里的 `local_uid`。
+    pub fn mark_pop3_message_ignored(&self, account_id: &str, local_uid: u32) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE pop3_messages SET ignored = 1 WHERE account_id = ?1 AND local_uid = ?2",
+            params![account_id, local_uid],
+        )?;
+        Ok(())
+    }
+
+    /// 下一个可用的本地 UID。0 保留给本地草稿，因此空表从 1 开始。
+    pub fn next_pop3_uid(&self, account_id: &str) -> StoreResult<u32> {
+        let max: Option<i64> = self.conn.query_row(
+            "SELECT MAX(local_uid) FROM pop3_messages WHERE account_id = ?1",
+            params![account_id],
+            |row| row.get(0),
+        )?;
+        Ok(max.unwrap_or(0).saturating_add(1) as u32)
+    }
+
+    /// 按本地 UID 找回服务器 UIDL。
+    ///
+    /// 取附件正文时要用它把本地邮件定位回服务器上的那一封：
+    /// POP3 没有 UID，`RETR` 只认会话内的序号，必须先由 UIDL 换出序号。
+    pub fn pop3_uidl_for_local_uid(
+        &self,
+        account_id: &str,
+        local_uid: u32,
+    ) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT uidl FROM pop3_messages WHERE account_id = ?1 AND local_uid = ?2",
+                params![account_id, local_uid],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// 保存地址簿配置。同一账户重复保存即整份覆盖，密码重新加密落库。
+    pub fn save_carddav_config(&self, config: &CardDavConfig) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO carddav_accounts \
+             (account_id, base_url, book_url, username, password, enabled, last_sync) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(account_id) DO UPDATE SET \
+                base_url = excluded.base_url, book_url = excluded.book_url, \
+                username = excluded.username, password = excluded.password, \
+                enabled = excluded.enabled, last_sync = excluded.last_sync",
+            params![
+                config.account_id,
+                config.base_url,
+                config.book_url,
+                config.username,
+                self.cipher.encrypt(&config.password),
+                config.enabled as i32,
+                config.last_sync.map(|value| value.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_carddav_config(&self, account_id: &str) -> StoreResult<Option<CardDavConfig>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT account_id, base_url, book_url, username, password, enabled, last_sync \
+                 FROM carddav_accounts WHERE account_id = ?1",
+                params![account_id],
+                |row| carddav_config_from_row(row, &self.cipher),
+            )
+            .optional()?)
+    }
+
+    pub fn list_carddav_configs(&self) -> StoreResult<Vec<CardDavConfig>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, base_url, book_url, username, password, enabled, last_sync \
+             FROM carddav_accounts ORDER BY account_id",
+        )?;
+        let rows = stmt.query_map([], |row| carddav_config_from_row(row, &self.cipher))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 删除配置连同它的联系人缓存：留着孤儿联系人只会让补全出现已解绑的地址。
+    pub fn delete_carddav_config(&self, account_id: &str) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM carddav_contacts WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "DELETE FROM carddav_accounts WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_carddav_last_sync(&self, account_id: &str, when: DateTime<Utc>) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE carddav_accounts SET last_sync = ?1 WHERE account_id = ?2",
+            params![when.to_rfc3339(), account_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_carddav_book_url(&self, account_id: &str, book_url: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE carddav_accounts SET book_url = ?1 WHERE account_id = ?2",
+            params![book_url, account_id],
+        )?;
+        Ok(())
+    }
+
+    /// 用服务器上的全量结果替换本地缓存，同事务完成。
+    ///
+    /// 用「整份替换」而不是「增量合并」：地址簿是服务器说了算的数据源，
+    /// 服务器上删掉的联系人必须在本地一起消失，否则补全会推荐已经不存在的人。
+    ///
+    /// 例外是 `local:/` 开头的纯本地联系人：它们从没进过服务器，
+    /// 一旦随整份替换一起删掉，用户先前手动加的人会在开启同步后凭空消失。
+    pub fn replace_carddav_contacts(
+        &self,
+        account_id: &str,
+        contacts: &[CardDavContact],
+    ) -> StoreResult<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM carddav_contacts WHERE account_id = ?1 AND href NOT LIKE 'local:/%'",
+            params![account_id],
+        )?;
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO carddav_contacts \
+                 (account_id, href, uid, name, address, etag, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(account_id, href) DO UPDATE SET \
+                    uid = excluded.uid, name = excluded.name, address = excluded.address, \
+                    etag = excluded.etag, updated_at = excluded.updated_at",
+            )?;
+            for contact in contacts {
+                stmt.execute(params![
+                    account_id,
+                    contact.href,
+                    contact.uid,
+                    contact.name,
+                    contact.address,
+                    contact.etag,
+                    contact.updated_at.to_rfc3339(),
+                ])?;
+                written += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    pub fn upsert_carddav_contact(&self, contact: &CardDavContact) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO carddav_contacts \
+             (account_id, href, uid, name, address, etag, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(account_id, href) DO UPDATE SET \
+                uid = excluded.uid, name = excluded.name, address = excluded.address, \
+                etag = excluded.etag, updated_at = excluded.updated_at",
+            params![
+                contact.account_id,
+                contact.href,
+                contact.uid,
+                contact.name,
+                contact.address,
+                contact.etag,
+                contact.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_carddav_contact(&self, account_id: &str, href: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM carddav_contacts WHERE account_id = ?1 AND href = ?2",
+            params![account_id, href],
+        )?;
+        Ok(())
+    }
+
+    /// 列出地址簿联系人；`account_id` 为 `None` 时跨账户。
+    pub fn list_carddav_contacts(&self, account_id: Option<&str>) -> StoreResult<Vec<CardDavContact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account_id, href, uid, name, address, etag, updated_at \
+             FROM carddav_contacts WHERE (?1 IS NULL OR account_id = ?1) \
+             ORDER BY name COLLATE NOCASE, address",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| {
+            let updated_at: String = row.get(6)?;
+            Ok(CardDavContact {
+                account_id: row.get(0)?,
+                href: row.get(1)?,
+                uid: row.get(2)?,
+                name: row.get(3)?,
+                address: row.get(4)?,
+                etag: row.get(5)?,
+                updated_at: updated_at.parse().unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn get_unread_count(&self, account_id: &str, folder_name: &str) -> StoreResult<u32> {
         Ok(self
             .conn
@@ -1478,6 +2348,33 @@ impl MailStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 桌面小组件的数据源：收件箱未读总数 + 最近 `limit` 封未读邮件。
+    ///
+    /// 口径与列表页一致——只认 `folders.special_use = 'Inbox'`，草稿、已发送、垃圾箱
+    /// 里的 `is_read = 0` 不计入（草稿恒为未读，算进去角标会一直挂着）。
+    /// 计数与列表用同一条 JOIN 条件，避免出现「角标 5、列表只有 2 封」的对不上。
+    pub fn widget_summary(&self, limit: u32) -> StoreResult<WidgetSummary> {
+        let unread_total = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages m \
+             JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder_name \
+             WHERE f.special_use = 'Inbox' AND m.is_read = 0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let sql = format!(
+            "SELECT {} FROM messages m \
+             JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder_name \
+             WHERE f.special_use = 'Inbox' AND m.is_read = 0 \
+             ORDER BY m.date DESC LIMIT ?1",
+            qualified_message_columns()
+        );
+        let messages = self.query_messages(&sql, params![limit])?;
+        Ok(WidgetSummary {
+            unread_total: unread_total as u32,
+            messages,
+        })
     }
 
     pub fn save_rule(&self, rule: &MailRule) -> StoreResult<()> {
@@ -1718,6 +2615,225 @@ impl MailStore {
         self.conn.execute(
             "DELETE FROM virtual_folders WHERE id = ?1",
             params![folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// 列出全部待办事项。
+    ///
+    /// 排序口径：未完成在前，其次「有到期时间」在前，再按到期时间升序，
+    /// 最后用创建时间兜底保证顺序稳定。SQLite 里 `NULL` 参与排序时默认排在最前，
+    /// 必须显式写 `due_at IS NULL` 才能把不限期任务排到有期限任务之后。
+    pub fn list_tasks(&self) -> StoreResult<Vec<MailTask>> {
+        let sql = format!(
+            "SELECT {} FROM mail_tasks \
+             ORDER BY completed ASC, due_at IS NULL ASC, due_at ASC, created_at ASC",
+            TASK_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 新建或覆盖一条待办事项。
+    ///
+    /// 标题去首尾空白后为空直接拒绝：列表里会出现点不中的空行。
+    /// 覆盖时保留原有 `created_at`，否则每次编辑都会把任务挪到列表末尾。
+    pub fn save_task(&self, task: &MailTask) -> StoreResult<()> {
+        let title = task.title.trim();
+        if title.is_empty() {
+            return Err(StoreError::message("待办标题不能为空"));
+        }
+        let due_at = task.due_at.map(scheduled_timestamp);
+        let message_id = task
+            .message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        self.conn.execute(
+            "INSERT INTO mail_tasks (id, title, note, due_at, completed, message_id, \
+             message_subject, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, note = excluded.note, \
+             due_at = excluded.due_at, completed = excluded.completed, \
+             message_id = excluded.message_id, message_subject = excluded.message_subject",
+            params![
+                task.id,
+                title,
+                task.note.trim(),
+                due_at,
+                task.completed as i32,
+                message_id,
+                task.message_subject.trim(),
+                scheduled_timestamp(task.created_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 切换完成状态。只改一列，避免前端为了打个勾回传整条记录。
+    pub fn set_task_completed(&self, task_id: &str, completed: bool) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE mail_tasks SET completed = ?1 WHERE id = ?2",
+            params![completed as i32, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> StoreResult<()> {
+        self.conn.execute("DELETE FROM mail_tasks WHERE id = ?1", params![task_id])?;
+        Ok(())
+    }
+
+    /// 列出全部日历事件，按开始时间升序——议程列表直接按这个顺序渲染。
+    pub fn list_calendar_events(&self) -> StoreResult<Vec<CalendarEvent>> {
+        let sql = format!(
+            "SELECT {} FROM calendar_events ORDER BY start_at ASC, id ASC",
+            EVENT_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], event_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 按 iCalendar UID 查找事件，导入时用来去重。
+    pub fn find_calendar_event_by_uid(&self, uid: &str) -> StoreResult<Option<CalendarEvent>> {
+        let sql = format!(
+            "SELECT {} FROM calendar_events WHERE uid = ?1 LIMIT 1",
+            EVENT_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let event = stmt.query_row(params![uid], event_from_row).optional()?;
+        Ok(event)
+    }
+
+    /// 新建或覆盖一条日历事件，并在同一个事务里维护提醒排期。
+    ///
+    /// 事件与排期必须一起提交：只写事件会「设了提醒却不弹」，
+    /// 只写排期会让提醒指向不存在的事件。
+    pub fn save_calendar_event(&self, event: &CalendarEvent) -> StoreResult<()> {
+        let title = event.title.trim();
+        if title.is_empty() {
+            return Err(StoreError::message("日历事件标题不能为空"));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO calendar_events (id, title, description, location, start_at, end_at, \
+             all_day, uid, rrule, reminder_minutes, source, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, \
+             description = excluded.description, location = excluded.location, \
+             start_at = excluded.start_at, end_at = excluded.end_at, \
+             all_day = excluded.all_day, uid = excluded.uid, rrule = excluded.rrule, \
+             reminder_minutes = excluded.reminder_minutes, source = excluded.source, \
+             updated_at = excluded.updated_at",
+            params![
+                event.id,
+                title,
+                event.description.trim(),
+                event.location.trim(),
+                scheduled_timestamp(event.start_at),
+                scheduled_timestamp(event.end_at),
+                event.all_day as i32,
+                event.uid.trim(),
+                event.rrule.trim(),
+                event.reminder_minutes,
+                event.source.trim(),
+                scheduled_timestamp(event.created_at),
+                scheduled_timestamp(event.updated_at),
+            ],
+        )?;
+        match event.reminder_minutes {
+            Some(minutes) => {
+                let fire_at = event.start_at - Duration::minutes(minutes.max(0));
+                // 时间没变就保留已提醒状态，否则每次编辑都会把提醒重新弹一遍；
+                // 时间变了才清空状态，让新时刻能正常提醒。
+                tx.execute(
+                    "INSERT INTO calendar_reminders (event_id, fire_at, last_notified_at) \
+                     VALUES (?1, ?2, NULL) \
+                     ON CONFLICT(event_id) DO UPDATE SET fire_at = excluded.fire_at, \
+                     last_notified_at = NULL \
+                     WHERE calendar_reminders.fire_at <> excluded.fire_at",
+                    params![event.id, scheduled_timestamp(fire_at)],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM calendar_reminders WHERE event_id = ?1",
+                    params![event.id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 删除事件并连带删除提醒排期，避免留下指向不存在事件的提醒。
+    pub fn delete_calendar_event(&self, event_id: &str) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM calendar_events WHERE id = ?1",
+            params![event_id],
+        )?;
+        tx.execute(
+            "DELETE FROM calendar_reminders WHERE event_id = ?1",
+            params![event_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 取出到点且尚未提醒的排期，按触发时间升序。
+    ///
+    /// 用 `last_notified_at IS NULL` 而不是比对时间窗口：时间窗口在应用重启、
+    /// 机器休眠后容易漏提醒，而「提醒过就打标记」不受这些影响。
+    pub fn list_due_calendar_reminders(
+        &self,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Vec<CalendarReminder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.event_id, e.title, e.start_at, r.fire_at \
+             FROM calendar_reminders r JOIN calendar_events e ON e.id = r.event_id \
+             WHERE r.last_notified_at IS NULL AND r.fire_at <= ?1 \
+             ORDER BY r.fire_at ASC",
+        )?;
+        let rows = stmt.query_map(params![scheduled_timestamp(now)], |row| {
+            let start_at: String = row.get(2)?;
+            let fire_at: String = row.get(3)?;
+            Ok(CalendarReminder {
+                event_id: row.get(0)?,
+                title: row.get(1)?,
+                start_at: start_at.parse().unwrap_or_else(|_| Utc::now()),
+                fire_at: fire_at.parse().unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 标记已提醒；同一个 `fire_at` 从此不再命中，这就是提醒去重的落点。
+    pub fn mark_calendar_reminder_notified(
+        &self,
+        event_id: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE calendar_reminders SET last_notified_at = ?1 WHERE event_id = ?2",
+            params![scheduled_timestamp(now), event_id],
+        )?;
+        Ok(())
+    }
+
+    /// 稍后提醒：推后触发时刻并清空提醒状态，下一轮检查会再次命中。
+    pub fn snooze_calendar_reminder(
+        &self,
+        event_id: &str,
+        minutes: i64,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        let fire_at = now + Duration::minutes(minutes.max(0));
+        self.conn.execute(
+            "UPDATE calendar_reminders SET fire_at = ?1, last_notified_at = NULL \
+             WHERE event_id = ?2",
+            params![scheduled_timestamp(fire_at), event_id],
         )?;
         Ok(())
     }
@@ -2074,6 +3190,10 @@ mod tests {
             attachments: Vec::new(),
             snoozed_until: None,
             labels: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            calendar_invite: None,
+            calendar_reply: String::new(),
         }
     }
 
@@ -2388,6 +3508,11 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM mail_templates", [], |row| row.get(0))
             .unwrap();
         assert_eq!(template_count, 0);
+        let task_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM mail_tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_count, 0);
 
         // 迁移后老表可正常读写
         seed_account(&store);
@@ -2576,6 +3701,231 @@ mod tests {
     }
 
     #[test]
+    fn draft_snapshot_carries_every_field_needed_to_build_a_message() {
+        let store = store();
+        seed_account(&store);
+        let bcc = r#"[{"name":null,"address":"secret@example.com"}]"#;
+        let recipients = r#"[{"name":"李四","address":"lisi@example.com"}]"#;
+        let id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "同步草稿",
+                recipients,
+                recipients,
+                Some(bcc),
+                Some("纯文本正文"),
+                Some("<p>富文本正文</p>"),
+                None,
+            )
+            .unwrap();
+
+        let snapshot = store.get_draft_snapshot(&id).unwrap().expect("本地草稿应能取到快照");
+        assert_eq!(snapshot.account_id, "acc-1");
+        assert_eq!(snapshot.folder_name, "Drafts");
+        assert_eq!(snapshot.subject, "同步草稿");
+        assert_eq!(snapshot.recipients, recipients);
+        assert_eq!(snapshot.bcc, bcc);
+        assert_eq!(snapshot.body_text.as_deref(), Some("纯文本正文"));
+        assert_eq!(snapshot.body_html.as_deref(), Some("<p>富文本正文</p>"));
+        assert_eq!(snapshot.remote_uid, 0, "还没同步过时服务器 UID 为 0");
+
+        store.set_draft_remote_uid(&id, 42).unwrap();
+        let snapshot = store.get_draft_snapshot(&id).unwrap().expect("改过 UID 仍应取到快照");
+        assert_eq!(snapshot.remote_uid, 42, "APPEND 成功后要记下服务器 UID");
+    }
+
+    #[test]
+    fn save_messages_skips_uids_claimed_by_local_draft() {
+        let store = store();
+        seed_account(&store);
+        let id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "本机草稿",
+                "[]",
+                "[]",
+                None,
+                Some("正文"),
+                None,
+                None,
+            )
+            .unwrap();
+        store.set_draft_remote_uid(&id, 7).unwrap();
+
+        let mut claimed = sample_message("server-7", 7, "服务器上的同一份草稿", 3);
+        claimed.account_id = "acc-1".to_string();
+        let mut other = sample_message("server-8", 8, "另一封草稿", 3);
+        other.account_id = "acc-1".to_string();
+
+        let saved = store
+            .save_messages("acc-1", "Drafts", &[claimed, other])
+            .unwrap();
+        assert_eq!(saved, 1, "被本机草稿认领的 UID 要跳过，只落另一封");
+        assert!(store.get_message("server-7").unwrap().is_none(), "同一份草稿不应重复落库");
+        assert!(store.get_message("server-8").unwrap().is_some());
+        assert_eq!(
+            store.list_messages("acc-1", "Drafts", 10, 0).unwrap().len(),
+            2,
+            "草稿箱里应只有本机草稿 + 另一封"
+        );
+    }
+
+    #[test]
+    fn clear_folder_messages_resets_remote_uid_but_keeps_local_draft() {
+        let store = store();
+        seed_account(&store);
+        let id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "UIDVALIDITY 重置前的草稿",
+                "[]",
+                "[]",
+                None,
+                Some("正文"),
+                None,
+                None,
+            )
+            .unwrap();
+        store.set_draft_remote_uid(&id, 9).unwrap();
+
+        let removed = store.clear_folder_messages("acc-1", "Drafts").unwrap();
+        assert_eq!(removed, 0, "只有本地草稿时没有服务器记录可清");
+
+        let snapshot = store.get_draft_snapshot(&id).unwrap().expect("本地草稿必须保留");
+        assert_eq!(snapshot.remote_uid, 0, "UID 空间已重置，旧服务器 UID 必须作废");
+    }
+
+    #[test]
+    fn pending_draft_delete_is_deduplicated_and_removable() {
+        let store = store();
+        seed_account(&store);
+
+        store.add_pending_draft_delete("acc-1", "Drafts", 15).unwrap();
+        store.add_pending_draft_delete("acc-1", "Drafts", 15).unwrap();
+        store.add_pending_draft_delete("acc-1", "Drafts", 16).unwrap();
+        assert_eq!(
+            store.list_pending_draft_deletes("acc-1").unwrap(),
+            vec![
+                ("Drafts".to_string(), 15),
+                ("Drafts".to_string(), 16)
+            ],
+            "同一个 UID 重复记录失败也只留一条"
+        );
+
+        store.remove_pending_draft_delete("acc-1", "Drafts", 15).unwrap();
+        assert_eq!(
+            store.list_pending_draft_deletes("acc-1").unwrap(),
+            vec![("Drafts".to_string(), 16)],
+            "删成功后要清掉对应记录"
+        );
+    }
+
+    #[test]
+    fn pending_draft_deletes_are_scoped_per_account() {
+        let store = store();
+        seed_account(&store);
+        store.add_pending_draft_delete("acc-1", "Drafts", 20).unwrap();
+        store.add_pending_draft_delete("acc-2", "Drafts", 21).unwrap();
+
+        assert_eq!(
+            store.list_pending_draft_deletes("acc-1").unwrap(),
+            vec![("Drafts".to_string(), 20)],
+            "只取本账户的待清理记录，不能跨账户误删"
+        );
+    }
+
+    #[test]
+    fn pop3_uidls_are_recorded_and_deduplicated() {
+        let store = store();
+        seed_account(&store);
+
+        assert_eq!(
+            store.next_pop3_uid("acc-1").unwrap(),
+            1,
+            "空表从 1 开始，0 要留给本地草稿"
+        );
+
+        store.record_pop3_message("acc-1", "uidl-a", 1).unwrap();
+        assert_eq!(store.next_pop3_uid("acc-1").unwrap(), 2);
+
+        store.record_pop3_message("acc-1", "uidl-a", 1).unwrap();
+        assert_eq!(
+            store.seen_pop3_uidls("acc-1").unwrap().len(),
+            1,
+            "同一 UIDL 重复记录只能留一行，否则同步集合会无限膨胀"
+        );
+
+        store.record_pop3_message("acc-1", "uidl-b", 2).unwrap();
+        let seen = store.seen_pop3_uidls("acc-1").unwrap();
+        assert!(seen.contains("uidl-a") && seen.contains("uidl-b"));
+        assert_eq!(store.next_pop3_uid("acc-1").unwrap(), 3);
+    }
+
+    #[test]
+    fn pop3_locally_deleted_message_is_still_skipped() {
+        let store = store();
+        seed_account(&store);
+        store.record_pop3_message("acc-1", "uidl-gone", 5).unwrap();
+
+        store.mark_pop3_message_ignored("acc-1", 5).unwrap();
+
+        assert!(
+            store.seen_pop3_uidls("acc-1").unwrap().contains("uidl-gone"),
+            "本地删掉的邮件服务器上还在，必须继续算「已见过」，否则会被重新拉回来"
+        );
+    }
+
+    #[test]
+    fn pop3_uidls_are_scoped_per_account() {
+        let store = store();
+        seed_account(&store);
+        store.record_pop3_message("acc-1", "uidl-1", 1).unwrap();
+        store.record_pop3_message("acc-2", "uidl-2", 1).unwrap();
+
+        let seen = store.seen_pop3_uidls("acc-1").unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen.contains("uidl-1"));
+        assert!(!seen.contains("uidl-2"), "跳过集合不能跨账户混用");
+    }
+
+    #[test]
+    fn delete_message_by_uid_removes_only_matching_server_message() {
+        let store = store();
+        seed_account(&store);
+        let draft_id = store
+            .save_draft(
+                "acc-1",
+                "Drafts",
+                "本机草稿",
+                "[]",
+                "[]",
+                None,
+                Some("正文"),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut revived = sample_message("server-31", 31, "被复活的草稿", 3);
+        revived.account_id = "acc-1".to_string();
+        revived.folder = "Drafts".to_string();
+        store.save_messages("acc-1", "Drafts", &[revived]).unwrap();
+
+        store.delete_message_by_uid("acc-1", "Drafts", 31).unwrap();
+        assert!(
+            store.get_message("server-31").unwrap().is_none(),
+            "服务器副本删掉后本地缓存也要消失"
+        );
+        assert!(
+            store.get_draft_snapshot(&draft_id).unwrap().is_some(),
+            "uid = 0 的本机草稿不能被按 UID 的删除误伤"
+        );
+    }
+
+    #[test]
     fn list_messages_orders_by_date_desc_and_paginates() {
         let store = store();
         seed_account(&store);
@@ -2675,6 +4025,9 @@ mod tests {
                 "正文",
                 true,
                 &attachments,
+                "",
+                None,
+                None, None
             )
             .unwrap();
 
@@ -2684,6 +4037,196 @@ mod tests {
         assert!(message.has_attachments);
         assert_eq!(message.attachments.len(), 1);
         assert_eq!(message.attachments[0].filename, "报表.pdf");
+    }
+
+    #[test]
+    fn update_message_body_persists_unsubscribe_headers() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "促销", 1)])
+            .unwrap();
+
+        // 未取正文前两列为 NULL，前端不应出现退订入口
+        let before = store.get_message("m-1").unwrap().unwrap();
+        assert!(before.list_unsubscribe.is_none());
+        assert!(before.list_unsubscribe_post.is_none());
+
+        store
+            .update_message_body(
+                "m-1",
+                Some("正文"),
+                None,
+                "正文",
+                false,
+                &[],
+                "",
+                Some("<https://example.com/u?id=1>, <mailto:u@example.com>"),
+                Some("List-Unsubscribe=One-Click"), None
+            )
+            .unwrap();
+
+        let message = store.get_message("m-1").unwrap().unwrap();
+        assert_eq!(
+            message.list_unsubscribe.as_deref(),
+            Some("<https://example.com/u?id=1>, <mailto:u@example.com>")
+        );
+        assert_eq!(
+            message.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+    }
+
+    #[test]
+    fn update_message_body_persists_calendar_invite() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "会议", 1)])
+            .unwrap();
+
+        // 未取正文前没有邀请，阅读器不应出现回复按钮
+        let before = store.get_message("m-1").unwrap().unwrap();
+        assert!(before.calendar_invite.is_none());
+        assert!(before.calendar_reply.is_empty());
+
+        let invite = CalendarInvite {
+            uid: "evt-1@example.com".to_string(),
+            method: "REQUEST".to_string(),
+            summary: "季度评审".to_string(),
+            description: "议程".to_string(),
+            location: "会议室 A".to_string(),
+            organizer_name: "李四".to_string(),
+            organizer_email: "lisi@example.com".to_string(),
+            start_at: Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap(),
+            end_at: Utc.with_ymd_and_hms(2026, 3, 1, 11, 0, 0).unwrap(),
+            all_day: false,
+            sequence: 2,
+        };
+
+        store
+            .update_message_body("m-1", None, None, "", false, &[], "", None, None, Some(&invite))
+            .unwrap();
+
+        let message = store.get_message("m-1").unwrap().unwrap();
+        let stored = message.calendar_invite.expect("邀请应落库");
+        assert_eq!(stored.uid, "evt-1@example.com");
+        assert_eq!(stored.organizer_email, "lisi@example.com");
+        assert_eq!(stored.sequence, 2);
+        assert!(!stored.all_day);
+    }
+
+    #[test]
+    fn set_calendar_reply_updates_only_target_row() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages(
+                "acc-1",
+                "INBOX",
+                &[
+                    sample_message("m-1", 1, "会议", 1),
+                    sample_message("m-2", 2, "其它", 2),
+                ],
+            )
+            .unwrap();
+
+        store.set_calendar_reply("m-1", "accept").unwrap();
+
+        let first = store.get_message("m-1").unwrap().unwrap();
+        assert_eq!(first.calendar_reply, "accept");
+        let second = store.get_message("m-2").unwrap().unwrap();
+        assert!(second.calendar_reply.is_empty());
+    }
+
+    #[test]
+    fn auto_reply_config_roundtrip_and_default() {
+        let store = store();
+        let default = store.get_auto_reply_config("acc-1").unwrap();
+        assert!(!default.enabled);
+        assert_eq!(default.account_id, "acc-1");
+        assert_eq!(default.body, "");
+
+        let config = AutoReplyConfig {
+            account_id: "acc-1".to_string(),
+            enabled: true,
+            subject: "已收到：{subject}".to_string(),
+            body: "我在休假，下周回复。".to_string(),
+            start_at: Some(Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap()),
+            end_at: Some(Utc.with_ymd_and_hms(2026, 2, 10, 0, 0, 0).unwrap()),
+        };
+        store.save_auto_reply_config(&config).unwrap();
+
+        let stored = store.get_auto_reply_config("acc-1").unwrap();
+        assert_eq!(stored, config);
+        // 按账户分键，另一个账户读到的仍是默认值
+        let other = store.get_auto_reply_config("acc-2").unwrap();
+        assert!(!other.enabled);
+        assert_eq!(other.account_id, "acc-2");
+    }
+
+    #[test]
+    fn auto_reply_log_dedupes_and_prunes_expired() {
+        let store = store();
+        let now = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+        assert!(store.auto_reply_last("acc-1", "a@example.com").unwrap().is_none());
+
+        store.mark_auto_replied("acc-1", "A@Example.com", now).unwrap();
+        // 地址大小写不敏感：换一种写法仍能命中去重记录
+        let last = store.auto_reply_last("acc-1", "a@example.com").unwrap();
+        assert_eq!(last, Some(now));
+
+        // 超出窗口的记录在下次写入时被剪掉，避免 app_meta 无限增长
+        store
+            .mark_auto_replied(
+                "acc-1",
+                "old@example.com",
+                now - Duration::days(crate::mail::auto_reply::DEDUPE_WINDOW_DAYS + 1),
+            )
+            .unwrap();
+        store.mark_auto_replied("acc-1", "new@example.com", now).unwrap();
+        assert!(store.auto_reply_last("acc-1", "old@example.com").unwrap().is_none());
+        assert_eq!(store.auto_reply_last("acc-1", "new@example.com").unwrap(), Some(now));
+        // 第一条记录仍在窗口内，不应被连带剪掉
+        assert_eq!(store.auto_reply_last("acc-1", "a@example.com").unwrap(), Some(now));
+    }
+
+    #[test]
+    fn ai_config_roundtrips_and_encrypts_api_key() {
+        let store = store();
+        let default = store.get_ai_config().unwrap();
+        assert_eq!(default, AiConfig::default());
+        assert!(!default.enabled);
+
+        let config = AiConfig {
+            enabled: true,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            api_key: "sk-plain-secret".to_string(),
+        };
+        store.save_ai_config(&config).unwrap();
+
+        let stored = store.get_ai_config().unwrap();
+        assert_eq!(stored, config);
+
+        // 落库必须是密文：明文 key 不允许出现在 app_meta 里
+        let raw = store.get_meta_string("ai_config").unwrap().unwrap();
+        assert!(!raw.contains("sk-plain-secret"), "api_key 不能明文落库");
+        assert!(raw.contains(crate::mail::crypto::ENCRYPTED_PREFIX));
+    }
+
+    #[test]
+    fn ai_config_keeps_empty_api_key_empty() {
+        let store = store();
+        let config = AiConfig {
+            enabled: false,
+            base_url: "http://localhost:11434".to_string(),
+            model: "qwen2.5".to_string(),
+            api_key: String::new(),
+        };
+        store.save_ai_config(&config).unwrap();
+        // 本地模型不需要 key；空串不能被加密成 `aes:...` 导致前端显示密文
+        assert_eq!(store.get_ai_config().unwrap().api_key, "");
     }
 
     #[test]
@@ -2744,6 +4287,241 @@ mod tests {
 
         store.delete_message("m-1").unwrap();
         assert_eq!(fts_hits(&store, "年度总"), 0, "删除后索引条目应一并移除");
+    }
+
+    #[test]
+    fn search_matches_attachment_filenames() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "月度汇总", 1)])
+            .unwrap();
+        store
+            .update_message_body(
+                "m-1",
+                None,
+                None,
+                "",
+                true,
+                &[Attachment {
+                    filename: "季度报表.pdf".to_string(),
+                    content_type: "application/pdf".to_string(),
+                    size: 1024,
+                }],
+                "",
+                None,
+                None, None
+            )
+            .unwrap();
+
+        // 四字查询走 trigram 索引
+        assert_eq!(
+            store.search_messages("acc-1", "季度报表", 10).unwrap().len(),
+            1,
+            "附件名应能被长查询命中"
+        );
+        // 两字查询在 trigram 里没有词元，走 LIKE 也必须命中附件名
+        assert_eq!(
+            store.search_messages("acc-1", "报表", 10).unwrap().len(),
+            1,
+            "附件名应能被短查询命中"
+        );
+        assert!(
+            store.search_messages("acc-1", "合同", 10).unwrap().is_empty(),
+            "不相关的附件名不应命中"
+        );
+    }
+
+    #[test]
+    fn search_matches_attachment_text() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "月度汇总", 1)])
+            .unwrap();
+        store
+            .update_message_body(
+                "m-1",
+                None,
+                None,
+                "",
+                true,
+                &[],
+                "合同金额为三十万元 付款条款按季度结算",
+                None,
+                None, None
+            )
+            .unwrap();
+
+        // 四字查询走 trigram 索引
+        assert_eq!(
+            store.search_messages("acc-1", "付款条款", 10).unwrap().len(),
+            1,
+            "附件正文应能被长查询命中"
+        );
+        // 两字查询走 LIKE，也必须命中附件正文
+        assert_eq!(
+            store.search_messages("acc-1", "三十", 10).unwrap().len(),
+            1,
+            "附件正文应能被短查询命中"
+        );
+        assert!(
+            store
+                .search_messages("acc-1", "报销流程", 10)
+                .unwrap()
+                .is_empty(),
+            "附件正文里没有的内容不应命中"
+        );
+    }
+
+    #[test]
+    fn ensure_message_index_rebuilds_index_without_attachment_text() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "月度汇总", 1)])
+            .unwrap();
+        store
+            .update_message_body("m-1", None, None, "", true, &[], "付款条款按季度结算", None, None, None)
+            .unwrap();
+
+        // 还原成「四列但缺附件正文」的中间版本：附件名能搜到、附件正文搜不到
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS messages_fts_insert;
+                 DROP TRIGGER IF EXISTS messages_fts_delete;
+                 DROP TRIGGER IF EXISTS messages_fts_update;
+                 DROP TABLE IF EXISTS messages_fts;
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(
+                     subject, sender, recipients, attachments,
+                     content='messages', content_rowid='rowid',
+                     tokenize='trigram'
+                 );
+                 INSERT INTO messages_fts (messages_fts) VALUES ('rebuild');",
+            )
+            .unwrap();
+        store.set_meta_string("messages_fts_built", "1").unwrap();
+        assert_eq!(fts_hits(&store, "付款条款"), 0, "四列索引搜不到附件正文");
+
+        store.ensure_message_index().unwrap();
+        assert_eq!(fts_hits(&store, "付款条款"), 1, "升级后应回填附件正文词元");
+    }
+
+    #[test]
+    fn fts_index_tracks_attachment_changes() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "月度汇总", 1)])
+            .unwrap();
+        assert_eq!(fts_hits(&store, "季度报表"), 0, "尚未解析正文时不应有附件词元");
+
+        store
+            .update_message_body(
+                "m-1",
+                None,
+                None,
+                "",
+                true,
+                &[Attachment {
+                    filename: "季度报表.pdf".to_string(),
+                    content_type: "application/pdf".to_string(),
+                    size: 1024,
+                }],
+                "",
+                None,
+                None, None
+            )
+            .unwrap();
+        assert_eq!(fts_hits(&store, "季度报表"), 1, "解析出附件后应写入词元");
+
+        // 附件列被覆盖时触发器必须换词元，否则改名后仍能搜到旧文件名
+        store
+            .update_message_body(
+                "m-1",
+                None,
+                None,
+                "",
+                true,
+                &[Attachment {
+                    filename: "年度总结.pdf".to_string(),
+                    content_type: "application/pdf".to_string(),
+                    size: 1024,
+                }],
+                "",
+                None,
+                None, None
+            )
+            .unwrap();
+        assert_eq!(fts_hits(&store, "季度报表"), 0, "旧附件名的词元应已移除");
+        assert_eq!(fts_hits(&store, "年度总结"), 1, "新附件名的词元应已写入");
+    }
+
+    #[test]
+    fn ensure_message_index_rebuilds_three_column_index() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "月度汇总", 1)])
+            .unwrap();
+        store
+            .update_message_body(
+                "m-1",
+                None,
+                None,
+                "",
+                true,
+                &[Attachment {
+                    filename: "季度报表.pdf".to_string(),
+                    content_type: "application/pdf".to_string(),
+                    size: 1024,
+                }],
+                "",
+                None,
+                None, None
+            )
+            .unwrap();
+
+        // 还原成老版本的三列索引：只有主题/发件人/收件人，且 meta 已标记建过
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS messages_fts_insert;
+                 DROP TRIGGER IF EXISTS messages_fts_delete;
+                 DROP TRIGGER IF EXISTS messages_fts_update;
+                 DROP TABLE IF EXISTS messages_fts;
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(
+                     subject, sender, recipients,
+                     content='messages', content_rowid='rowid',
+                     tokenize='trigram'
+                 );
+                 CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
+                     INSERT INTO messages_fts (rowid, subject, sender, recipients)
+                     VALUES (new.rowid, new.subject, new.sender, new.recipients);
+                 END;
+                 CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
+                     INSERT INTO messages_fts (messages_fts, rowid, subject, sender, recipients)
+                     VALUES ('delete', old.rowid, old.subject, old.sender, old.recipients);
+                 END;
+                 INSERT INTO messages_fts (messages_fts) VALUES ('rebuild');",
+            )
+            .unwrap();
+        store.set_meta_string("messages_fts_built", "1").unwrap();
+        assert_eq!(fts_hits(&store, "季度报表"), 0, "老索引搜不到附件名");
+
+        store.ensure_message_index().unwrap();
+        assert_eq!(fts_hits(&store, "季度报表"), 1, "升级后应重建索引并回填附件名");
+        assert_eq!(
+            store.search_messages("acc-1", "季度报表", 10).unwrap().len(),
+            1
+        );
+        // 标记必须在回填之后重新打上：重建前先清掉它，崩溃后下次启动才会重新回填
+        assert_eq!(
+            store.get_meta_string("messages_fts_built").unwrap().as_deref(),
+            Some("1"),
+            "重建成功后应重新打上已建标记"
+        );
     }
 
     #[test]
@@ -2990,6 +4768,61 @@ mod tests {
             folders.iter().find(|f| f.name == "INBOX").unwrap().unread_count,
             1
         );
+    }
+
+    #[test]
+    fn widget_summary_counts_only_inbox_unread_and_sorts_by_date() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        seed_folder(&store, "Drafts", Some(SpecialUse::Drafts));
+
+        let mut read = sample_message("m-read", 3, "已读邮件", 3);
+        read.is_read = true;
+        store
+            .save_messages(
+                "acc-1",
+                "INBOX",
+                &[
+                    sample_message("m-1", 1, "未读一", 1),
+                    sample_message("m-2", 2, "未读二", 2),
+                    read,
+                ],
+            )
+            .unwrap();
+        // 草稿恒为未读，若计入会让角标一直挂着
+        store
+            .save_messages("acc-1", "Drafts", &[sample_message("m-4", 0, "草稿", 4)])
+            .unwrap();
+
+        let summary = store.widget_summary(5).unwrap();
+        assert_eq!(summary.unread_total, 2, "只统计收件箱未读");
+        assert_eq!(summary.messages.len(), 2);
+        assert_eq!(summary.messages[0].id, "m-2", "按日期倒序，最近的在前");
+        assert_eq!(summary.messages[1].id, "m-1");
+    }
+
+    #[test]
+    fn widget_summary_limit_truncates_list_but_not_total() {
+        let store = store();
+        seed_account(&store);
+        seed_folder(&store, "INBOX", Some(SpecialUse::Inbox));
+        store
+            .save_messages(
+                "acc-1",
+                "INBOX",
+                &[
+                    sample_message("m-1", 1, "未读一", 1),
+                    sample_message("m-2", 2, "未读二", 2),
+                    sample_message("m-3", 3, "未读三", 3),
+                ],
+            )
+            .unwrap();
+
+        let summary = store.widget_summary(1).unwrap();
+        assert_eq!(summary.unread_total, 3, "总数不受列表条数限制");
+        assert_eq!(summary.messages.len(), 1);
+        assert_eq!(summary.messages[0].id, "m-3");
     }
 
     #[test]
@@ -3779,6 +5612,276 @@ mod tests {
         assert_eq!(store.list_labels().unwrap().len(), 1, "标签本身保留");
     }
 
+    fn sample_task(id: &str, title: &str, due_at: Option<DateTime<Utc>>) -> MailTask {
+        MailTask {
+            id: id.to_string(),
+            title: title.to_string(),
+            note: String::new(),
+            due_at,
+            completed: false,
+            message_id: None,
+            message_subject: String::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn task_roundtrip_trims_title_and_keeps_message_link() {
+        let store = store();
+        let mut task = sample_task("task-1", "  回复报价单  ", None);
+        task.note = "  附上最新价目表  ".to_string();
+        task.message_id = Some("m-1".to_string());
+        task.message_subject = "关于报价".to_string();
+        store.save_task(&task).unwrap();
+
+        let loaded = store.list_tasks().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "回复报价单", "标题首尾空白必须去掉");
+        assert_eq!(loaded[0].note, "附上最新价目表");
+        assert_eq!(loaded[0].message_id.as_deref(), Some("m-1"));
+        assert_eq!(loaded[0].message_subject, "关于报价");
+        assert!(loaded[0].due_at.is_none());
+        assert!(!loaded[0].completed);
+    }
+
+    #[test]
+    fn task_with_blank_title_is_rejected() {
+        let store = store();
+        let err = store
+            .save_task(&sample_task("task-blank", "   ", None))
+            .unwrap_err();
+        assert!(err.to_string().contains("待办标题不能为空"));
+        assert!(store.list_tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_list_orders_unfinished_first_then_by_due() {
+        let store = store();
+        let base = Utc::now();
+        // 三种典型形态：已完成、未完成无期限、未完成有期限（早/晚）
+        store
+            .save_task(&MailTask {
+                completed: true,
+                ..sample_task("t-done", "已完成的任务", None)
+            })
+            .unwrap();
+        store
+            .save_task(&sample_task("t-nodue", "不限期任务", None))
+            .unwrap();
+        store
+            .save_task(&sample_task(
+                "t-late",
+                "晚到期任务",
+                Some(base + chrono::Duration::days(3)),
+            ))
+            .unwrap();
+        store
+            .save_task(&sample_task(
+                "t-early",
+                "早到期任务",
+                Some(base + chrono::Duration::days(1)),
+            ))
+            .unwrap();
+
+        let order: Vec<String> = store
+            .list_tasks()
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(
+            order,
+            vec!["t-early", "t-late", "t-nodue", "t-done"],
+            "未完成在前、有到期时间在前、到期升序，不限期与已完成排最后"
+        );
+    }
+
+    #[test]
+    fn task_overwrite_keeps_created_at_and_toggle_updates_one_row() {
+        let store = store();
+        let created = Utc::now() - chrono::Duration::days(10);
+        let mut task = sample_task("task-1", "原始标题", None);
+        task.created_at = created;
+        store.save_task(&task).unwrap();
+
+        // 覆盖时即使前端传了新的 created_at，也必须保留库里的原值，否则编辑会把任务挪到列表末尾
+        let mut edited = sample_task("task-1", "改过的标题", None);
+        edited.created_at = Utc::now();
+        store.save_task(&edited).unwrap();
+        let loaded = store.list_tasks().unwrap();
+        assert_eq!(loaded.len(), 1, "同 id 保存不应新增记录");
+        assert_eq!(loaded[0].title, "改过的标题");
+        assert_eq!(
+            loaded[0].created_at.timestamp(),
+            created.timestamp(),
+            "覆盖保存必须保留原有创建时间"
+        );
+
+        store.set_task_completed("task-1", true).unwrap();
+        assert!(store.list_tasks().unwrap()[0].completed);
+
+        store.delete_task("task-1").unwrap();
+        assert!(store.list_tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_blank_message_id_is_stored_as_none() {
+        let store = store();
+        let mut task = sample_task("task-1", "独立任务", None);
+        task.message_id = Some("   ".to_string());
+        store.save_task(&task).unwrap();
+        // 空白 ID 会变成指向不存在邮件的悬空引用，必须在落库前归一成 None
+        assert!(store.list_tasks().unwrap()[0].message_id.is_none());
+    }
+
+    fn sample_event(id: &str, start_at: DateTime<Utc>, reminder_minutes: Option<i64>) -> CalendarEvent {
+        CalendarEvent {
+            id: id.to_string(),
+            title: "团队周会".to_string(),
+            description: String::new(),
+            location: String::new(),
+            start_at,
+            end_at: start_at + chrono::Duration::hours(1),
+            all_day: false,
+            uid: format!("{}@swallowmail", id),
+            rrule: String::new(),
+            reminder_minutes,
+            source: "local".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn calendar_event_roundtrip_keeps_fields_and_orders_by_start() {
+        let store = store();
+        let later = Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
+        let earlier = Utc.with_ymd_and_hms(2026, 12, 14, 8, 0, 0).unwrap();
+        let mut late_event = sample_event("evt-late", later, None);
+        late_event.description = "  议程  ".to_string();
+        late_event.location = "  3F  ".to_string();
+        late_event.all_day = true;
+        late_event.rrule = "FREQ=WEEKLY".to_string();
+        store.save_calendar_event(&late_event).unwrap();
+        store
+            .save_calendar_event(&sample_event("evt-early", earlier, None))
+            .unwrap();
+
+        let loaded = store.list_calendar_events().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "evt-early", "列表必须按开始时间升序");
+        assert_eq!(loaded[1].id, "evt-late");
+        assert_eq!(loaded[1].description, "议程");
+        assert_eq!(loaded[1].location, "3F");
+        assert!(loaded[1].all_day);
+        assert_eq!(loaded[1].rrule, "FREQ=WEEKLY");
+        assert_eq!(loaded[1].start_at, later);
+    }
+
+    #[test]
+    fn calendar_event_blank_title_is_rejected() {
+        let store = store();
+        let mut event = sample_event("evt-1", Utc::now(), None);
+        event.title = "   ".to_string();
+        // 空标题会在议程列表里留下点不中的空行
+        assert!(store.save_calendar_event(&event).is_err());
+    }
+
+    #[test]
+    fn calendar_reminder_fires_once_then_snooze_fires_again() {
+        let store = store();
+        let start = Utc::now() + chrono::Duration::minutes(10);
+        store
+            .save_calendar_event(&sample_event("evt-1", start, Some(15)))
+            .unwrap();
+
+        // 提醒时刻已过（开始前 15 分钟），第一轮必须命中
+        let now = Utc::now();
+        let due = store.list_due_calendar_reminders(now).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].event_id, "evt-1");
+        assert_eq!(due[0].title, "团队周会");
+
+        store.mark_calendar_reminder_notified("evt-1", now).unwrap();
+        assert!(
+            store.list_due_calendar_reminders(now).unwrap().is_empty(),
+            "标记已提醒后不能再命中，否则每次轮询都会重复弹窗"
+        );
+
+        // 稍后 5 分钟：触发时刻被推到未来，当下不应命中
+        store.snooze_calendar_reminder("evt-1", 5, now).unwrap();
+        assert!(store.list_due_calendar_reminders(now).unwrap().is_empty());
+        // 推到之后再查必须重新命中
+        let later = now + chrono::Duration::minutes(6);
+        let due = store.list_due_calendar_reminders(later).unwrap();
+        assert_eq!(due.len(), 1, "稍后提醒到点后必须再次命中");
+    }
+
+    #[test]
+    fn calendar_reminder_resets_only_when_start_time_changes() {
+        let store = store();
+        let start = Utc::now() + chrono::Duration::minutes(10);
+        let mut event = sample_event("evt-1", start, Some(15));
+        store.save_calendar_event(&event).unwrap();
+        let now = Utc::now();
+        store.mark_calendar_reminder_notified("evt-1", now).unwrap();
+
+        // 时间没动，只改标题：已提醒状态必须保留，否则每次编辑都会重弹
+        event.title = "改过标题".to_string();
+        event.updated_at = Utc::now();
+        store.save_calendar_event(&event).unwrap();
+        assert!(store.list_due_calendar_reminders(now).unwrap().is_empty());
+
+        // 时间改了：排期跟着走，状态清空，新时刻能正常提醒
+        event.start_at = start + chrono::Duration::hours(2);
+        event.end_at = event.start_at + chrono::Duration::hours(1);
+        store.save_calendar_event(&event).unwrap();
+        let later = event.start_at - chrono::Duration::minutes(15);
+        let due = store.list_due_calendar_reminders(later).unwrap();
+        assert_eq!(due.len(), 1);
+        // 库里时间按秒截断，按秒比较即可确认排期跟着新开始时间走
+        assert_eq!(due[0].fire_at.timestamp(), later.timestamp());
+    }
+
+    #[test]
+    fn calendar_reminder_removed_when_reminder_cleared_or_event_deleted() {
+        let store = store();
+        let start = Utc::now() + chrono::Duration::minutes(10);
+        let mut event = sample_event("evt-1", start, Some(15));
+        store.save_calendar_event(&event).unwrap();
+        let now = Utc::now() + chrono::Duration::minutes(1);
+        assert_eq!(store.list_due_calendar_reminders(now).unwrap().len(), 1);
+
+        // 关掉提醒：排期必须一起删掉，否则还会弹一次已经取消的提醒
+        event.reminder_minutes = None;
+        store.save_calendar_event(&event).unwrap();
+        assert!(store.list_due_calendar_reminders(now).unwrap().is_empty());
+
+        event.reminder_minutes = Some(15);
+        store.save_calendar_event(&event).unwrap();
+        assert_eq!(store.list_due_calendar_reminders(now).unwrap().len(), 1);
+        // 删事件必须连带删排期，避免提醒指向不存在的事件
+        store.delete_calendar_event("evt-1").unwrap();
+        assert!(store.list_due_calendar_reminders(now).unwrap().is_empty());
+        assert!(store.list_calendar_events().unwrap().is_empty());
+    }
+
+    #[test]
+    fn calendar_find_by_uid_is_used_for_import_dedup() {
+        let store = store();
+        let start = Utc.with_ymd_and_hms(2026, 12, 14, 2, 0, 0).unwrap();
+        store
+            .save_calendar_event(&sample_event("evt-1", start, None))
+            .unwrap();
+
+        let found = store.find_calendar_event_by_uid("evt-1@swallowmail").unwrap();
+        assert_eq!(found.map(|event| event.id), Some("evt-1".to_string()));
+        assert!(
+            store.find_calendar_event_by_uid("missing@x").unwrap().is_none(),
+            "不存在的 UID 必须返回 None，导入时据此判定为新建"
+        );
+    }
+
     fn sample_scheduled(id: &str, scheduled_at: DateTime<Utc>) -> ScheduledMailRecord {
         ScheduledMailRecord {
             mail: ScheduledMail {
@@ -4237,6 +6340,319 @@ mod tests {
 
         let global = store.list_contacts(None, 1).unwrap();
         assert_eq!(global.len(), 1, "limit 应限制返回条数");
+    }
+
+    fn sample_carddav_config(account_id: &str) -> CardDavConfig {
+        CardDavConfig {
+            account_id: account_id.to_string(),
+            base_url: "https://dav.example.com/addressbooks/user".to_string(),
+            book_url: String::new(),
+            username: "dav-user".to_string(),
+            password: "地址簿口令".to_string(),
+            enabled: true,
+            last_sync: None,
+        }
+    }
+
+    fn sample_carddav_contact(account_id: &str, href: &str, name: &str, address: &str) -> CardDavContact {
+        CardDavContact {
+            account_id: account_id.to_string(),
+            href: href.to_string(),
+            uid: format!("uid-{}", href),
+            name: name.to_string(),
+            address: address.to_string(),
+            etag: "\"etag-1\"".to_string(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn save_carddav_config_encrypts_password() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_carddav_config(&sample_carddav_config("acc-1"))
+            .unwrap();
+
+        let loaded = store
+            .get_carddav_config("acc-1")
+            .unwrap()
+            .expect("配置应能读回");
+        assert_eq!(loaded.password, "地址簿口令");
+
+        let raw: String = store
+            .conn
+            .query_row(
+                "SELECT password FROM carddav_accounts WHERE account_id = 'acc-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            raw.starts_with(ENCRYPTED_PREFIX),
+            "地址簿密码必须加密落库，实际: {}",
+            raw
+        );
+        assert!(!raw.contains("地址簿口令"), "落库内容不能包含明文");
+    }
+
+    #[test]
+    fn save_carddav_config_is_idempotent_upsert() {
+        let store = store();
+        seed_account(&store);
+        let mut config = sample_carddav_config("acc-1");
+        store.save_carddav_config(&config).unwrap();
+
+        config.username = "new-user".to_string();
+        config.password = "新口令".to_string();
+        config.book_url = "https://dav.example.com/addressbooks/user/contacts/".to_string();
+        store.save_carddav_config(&config).unwrap();
+
+        let loaded = store.get_carddav_config("acc-1").unwrap().unwrap();
+        assert_eq!(loaded.username, "new-user");
+        assert_eq!(loaded.password, "新口令");
+        assert_eq!(
+            loaded.book_url,
+            "https://dav.example.com/addressbooks/user/contacts/"
+        );
+        assert_eq!(
+            store.list_carddav_configs().unwrap().len(),
+            1,
+            "重复保存只能有一行配置，否则每轮同步会建多条连接"
+        );
+    }
+
+    #[test]
+    fn replace_carddav_contacts_drops_removed_entries() {
+        let store = store();
+        seed_account(&store);
+        store
+            .replace_carddav_contacts(
+                "acc-1",
+                &[
+                    sample_carddav_contact("acc-1", "/a.vcf", "甲", "a@example.com"),
+                    sample_carddav_contact("acc-1", "/b.vcf", "乙", "b@example.com"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.list_carddav_contacts(Some("acc-1")).unwrap().len(), 2);
+
+        store
+            .replace_carddav_contacts(
+                "acc-1",
+                &[sample_carddav_contact("acc-1", "/a.vcf", "甲改", "a@example.com")],
+            )
+            .unwrap();
+
+        let contacts = store.list_carddav_contacts(Some("acc-1")).unwrap();
+        assert_eq!(
+            contacts.len(),
+            1,
+            "整份替换后，服务器上已删除的联系人必须一起消失: {:?}",
+            contacts
+        );
+        assert_eq!(contacts[0].name, "甲改");
+    }
+
+    #[test]
+    fn replace_carddav_contacts_keeps_local_only_contacts() {
+        let store = store();
+        seed_account(&store);
+        store
+            .upsert_carddav_contact(&sample_carddav_contact(
+                "acc-1",
+                "local:/uid-local.vcf",
+                "本地联系人",
+                "local@example.com",
+            ))
+            .unwrap();
+
+        store
+            .replace_carddav_contacts(
+                "acc-1",
+                &[sample_carddav_contact("acc-1", "/a.vcf", "甲", "a@example.com")],
+            )
+            .unwrap();
+
+        let contacts = store.list_carddav_contacts(Some("acc-1")).unwrap();
+        assert_eq!(
+            contacts.len(),
+            2,
+            "整份替换只该清服务器来源的联系人，纯本地联系人不该跟着消失: {:?}",
+            contacts
+        );
+        assert!(
+            contacts
+                .iter()
+                .any(|contact| contact.address == "local@example.com"),
+            "纯本地联系人被同步抹掉了"
+        );
+    }
+
+    #[test]
+    fn carddav_contacts_scope_by_account_and_survive_delete() {
+        let store = store();
+        seed_account(&store);
+        store.save_account(&sample_account("acc-2")).unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-1", "/a.vcf", "甲", "a@example.com"))
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-2", "/b.vcf", "乙", "b@example.com"))
+            .unwrap();
+
+        let scoped = store.list_carddav_contacts(Some("acc-1")).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].address, "a@example.com");
+
+        let global = store.list_carddav_contacts(None).unwrap();
+        assert_eq!(global.len(), 2, "跨账户时应取全部地址簿联系人");
+        let mut addresses: Vec<&str> = global.iter().map(|c| c.address.as_str()).collect();
+        addresses.sort_unstable();
+        assert_eq!(
+            addresses,
+            vec!["a@example.com", "b@example.com"],
+            "跨账户结果必须同时包含两个账户的联系人"
+        );
+    }
+
+    #[test]
+    fn delete_carddav_config_removes_cached_contacts() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_carddav_config(&sample_carddav_config("acc-1"))
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-1", "/a.vcf", "甲", "a@example.com"))
+            .unwrap();
+
+        store.delete_carddav_config("acc-1").unwrap();
+
+        assert!(store.get_carddav_config("acc-1").unwrap().is_none());
+        assert!(
+            store.list_carddav_contacts(Some("acc-1")).unwrap().is_empty(),
+            "解绑地址簿后必须清掉联系人缓存，否则补全会推荐已解绑的地址"
+        );
+    }
+
+    #[test]
+    fn set_carddav_book_url_and_last_sync_persist() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_carddav_config(&sample_carddav_config("acc-1"))
+            .unwrap();
+
+        store
+            .set_carddav_book_url("acc-1", "https://dav.example.com/addressbooks/user/contacts/")
+            .unwrap();
+        let when = Utc.with_ymd_and_hms(2026, 3, 4, 5, 6, 7).unwrap();
+        store.set_carddav_last_sync("acc-1", when).unwrap();
+
+        let loaded = store.get_carddav_config("acc-1").unwrap().unwrap();
+        assert_eq!(
+            loaded.book_url,
+            "https://dav.example.com/addressbooks/user/contacts/"
+        );
+        assert_eq!(loaded.last_sync, Some(when));
+    }
+
+    #[test]
+    fn delete_carddav_contact_removes_single_entry() {
+        let store = store();
+        seed_account(&store);
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-1", "/a.vcf", "甲", "a@example.com"))
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-1", "/b.vcf", "乙", "b@example.com"))
+            .unwrap();
+
+        store.delete_carddav_contact("acc-1", "/a.vcf").unwrap();
+        let contacts = store.list_carddav_contacts(Some("acc-1")).unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].href, "/b.vcf");
+    }
+
+    #[test]
+    fn list_contacts_merges_address_book_entries_first() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "一封", 1)])
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-1", "/a.vcf", "赵六", "zhaoliu@example.com"))
+            .unwrap();
+
+        let contacts = store.list_contacts(Some("acc-1"), 10).unwrap();
+        assert!(
+            contacts.iter().any(|c| c.address == "zhaoliu@example.com"),
+            "地址簿联系人必须并入补全结果，实际: {:?}",
+            contacts
+        );
+        assert_eq!(
+            contacts[0].address, "zhaoliu@example.com",
+            "地址簿联系人应排在只通过一次信的人前面，实际: {:?}",
+            contacts
+        );
+        assert_eq!(contacts[0].name.as_deref(), Some("赵六"));
+    }
+
+    #[test]
+    fn list_contacts_prefers_address_book_name_on_conflict() {
+        let store = store();
+        seed_account(&store);
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "一封", 1)])
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact(
+                "acc-1",
+                "/z.vcf",
+                "张三（地址簿）",
+                "ZHANGSAN@example.com",
+            ))
+            .unwrap();
+
+        let contacts = store.list_contacts(Some("acc-1"), 10).unwrap();
+        let zhangsan = contacts
+            .iter()
+            .find(|c| c.address.eq_ignore_ascii_case("zhangsan@example.com"))
+            .expect("地址簿与历史邮件的同一地址必须合并成一条");
+        assert_eq!(
+            zhangsan.name.as_deref(),
+            Some("张三（地址簿）"),
+            "地址簿是用户显式维护的数据，冲突时以它的名字为准"
+        );
+    }
+
+    #[test]
+    fn list_contacts_ignores_address_book_of_other_accounts_when_scoped() {
+        let store = store();
+        seed_account(&store);
+        store.save_account(&sample_account("acc-2")).unwrap();
+        store
+            .save_messages("acc-1", "INBOX", &[sample_message("m-1", 1, "一封", 1)])
+            .unwrap();
+        store
+            .upsert_carddav_contact(&sample_carddav_contact("acc-2", "/b.vcf", "乙", "b@example.com"))
+            .unwrap();
+
+        let scoped = store.list_contacts(Some("acc-1"), 10).unwrap();
+        assert!(
+            scoped.iter().all(|c| c.address != "b@example.com"),
+            "按账户过滤时不应混入其他账户地址簿的人: {:?}",
+            scoped
+        );
+
+        let global = store.list_contacts(None, 10).unwrap();
+        assert!(
+            global.iter().any(|c| c.address == "b@example.com"),
+            "跨账户时应包含各账户地址簿的人: {:?}",
+            global
+        );
     }
 
     #[test]

@@ -7,8 +7,10 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use imap::types::Flag;
 use regex::Regex;
 
+use crate::mail::attachment_text;
+use crate::mail::calendar::ics;
 use crate::mail::imap::client::TlsSession;
-use crate::mail::model::{Attachment, MailAddress, MailMessage};
+use crate::mail::model::{Attachment, CalendarInvite, MailAddress, MailMessage};
 use crate::mail::text::{build_preview, sanitize_html, strip_html, PREVIEW_MAX_CHARS};
 
 /// 单页默认拉取的邮件数；「加载更早邮件」按同一页大小继续向前翻。
@@ -194,6 +196,29 @@ pub fn append_message(session: &mut TlsSession, folder: &str, raw: &[u8]) -> Res
         .finish()
         .map(|_| ())
         .map_err(|e| format!("追加邮件到 {} 失败: {}", folder, e))
+}
+
+/// 把草稿追加到服务器草稿箱，返回服务器分配的 UID。
+///
+/// 与 [`append_message`] 的差别有两点：一是打上 `\Draft` 标记，草稿箱里才显示成草稿；
+/// 二是把 APPEND 返回的新 UID 交给调用方，下次更新草稿时靠它删掉服务器上的旧副本。
+/// 只有服务器支持 `UIDPLUS` 才会返回值，此时调用方按「服务器没给 UID」降级处理。
+pub fn append_draft_message(
+    session: &mut TlsSession,
+    folder: &str,
+    raw: &[u8],
+) -> Result<Option<u32>, String> {
+    let mut append = session.append(folder, raw);
+    append.flags([Flag::Seen, Flag::Draft]);
+    let appended = append
+        .finish()
+        .map_err(|e| format!("保存草稿到 {} 失败: {}", folder, e))?;
+    Ok(appended.uids.and_then(|uids| {
+        uids.into_iter().next().map(|member| match member {
+            imap_proto::UidSetMember::Uid(uid) => uid,
+            imap_proto::UidSetMember::UidRange(range) => *range.start(),
+        })
+    }))
 }
 
 pub fn move_message(
@@ -397,6 +422,43 @@ pub fn sync_older_messages(
     Ok(SyncPage { messages, has_more })
 }
 
+/// 一次 FETCH 取回多封邮件的完整头（不含正文）。
+///
+/// 自动回复判定只需要 `Auto-Submitted` / `Precedence` / `List-Id` 三个头，但 `HEADER.FIELDS`
+/// 的部分段在不同服务器的段路径写法不一致，取整段头更稳；头本身很小，代价可以接受。
+/// 返回按 UID 索引的原始头字节，取不到的 UID 不出现在结果里。
+pub fn fetch_message_headers(
+    session: &mut TlsSession,
+    folder: &str,
+    uids: &[u32],
+) -> Result<HashMap<u32, Vec<u8>>, String> {
+    if uids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    session
+        .select(folder)
+        .map_err(|e| format!("选择文件夹失败: {}", e))?;
+
+    let uid_set = uids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // 用 PEEK 而不是 BODY[]：判定只是读头，不能顺手把邮件标成已读
+    let fetched = session
+        .uid_fetch(&uid_set, "(UID BODY.PEEK[HEADER])")
+        .map_err(|e| format!("获取邮件头失败: {}", e))?;
+
+    let mut headers = HashMap::with_capacity(uids.len());
+    for msg in fetched.iter() {
+        if let (Some(uid), Some(header)) = (msg.uid, msg.header()) {
+            headers.insert(uid, header.to_vec());
+        }
+    }
+    Ok(headers)
+}
+
 /// 一条 IMAP FETCH 拉取整页邮件的 envelope，避免为每封邮件单独往返一次。
 fn fetch_envelopes(
     session: &mut TlsSession,
@@ -482,6 +544,11 @@ fn build_message_from_envelope(
         attachments: Vec::new(),
         snoozed_until: None,
         labels: Vec::new(),
+        // envelope 同步取不到任意头，退订信息要等取正文时才知道
+        list_unsubscribe: None,
+        list_unsubscribe_post: None,
+        calendar_invite: None,
+        calendar_reply: String::new(),
     }
 }
 
@@ -555,6 +622,14 @@ pub struct MessageBody {
     pub preview: String,
     pub has_attachments: bool,
     pub attachments: Vec<Attachment>,
+    /// 从 PDF / DOCX 附件抽出来的正文，供全文检索命中附件内容；抽不到时为空串。
+    pub attachment_text: String,
+    /// `List-Unsubscribe` 头原文，没有该头时为 `None`。
+    pub list_unsubscribe: Option<String>,
+    /// `List-Unsubscribe-Post` 头原文，没有该头时为 `None`。
+    pub list_unsubscribe_post: Option<String>,
+    /// 邮件里的会议邀请（`text/calendar` 部件），没有或解析失败时为 `None`。
+    pub calendar_invite: Option<CalendarInvite>,
 }
 
 pub fn fetch_message_body(
@@ -568,7 +643,10 @@ pub fn fetch_message_body(
 }
 
 /// 从解析后的邮件里提取正文、预览与附件元数据。
-fn extract_body(parsed: &mail_parser::Message<'_>) -> MessageBody {
+///
+/// 提到 `pub(crate)` 是为了让 POP3 复用同一套正文/附件抽取：POP3 拿到的是完整报文，
+/// 但正文与附件的判定口径必须和 IMAP 完全一致，否则同一封邮件在两条链路上显示不同。
+pub(crate) fn extract_body(parsed: &mail_parser::Message<'_>) -> MessageBody {
     // text_bodies() 同时包含 text/plain 与 text/html，旧实现直接取第一个，
     // 于是一封纯 HTML 邮件会被当成「纯文本正文」，HTML 源码还会进到预览里。
     let body_text = parsed
@@ -583,25 +661,32 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> MessageBody {
         .and_then(|part| part.text_contents())
         .map(sanitize_html);
 
-    let attachments: Vec<Attachment> = parsed
-        .attachments()
-        .map(|attachment| Attachment {
-            filename: attachment
-                .attachment_name()
-                .unwrap_or("unnamed")
-                .to_string(),
-            // ctype() 只返回 "application"，必须拼上 subtype 才是完整的 MIME 类型
-            content_type: match attachment.content_type() {
-                Some(content_type) => format!(
-                    "{}/{}",
-                    content_type.ctype(),
-                    content_type.subtype().unwrap_or("octet-stream")
-                ),
-                None => "application/octet-stream".to_string(),
-            },
-            size: attachment.contents().len() as u64,
-        })
-        .collect();
+    let mut attachments: Vec<Attachment> = Vec::new();
+    let mut attachment_texts: Vec<String> = Vec::new();
+    for attachment in parsed.attachments() {
+        let filename = attachment
+            .attachment_name()
+            .unwrap_or("unnamed")
+            .to_string();
+        // ctype() 只返回 "application"，必须拼上 subtype 才是完整的 MIME 类型
+        let content_type = match attachment.content_type() {
+            Some(content_type) => format!(
+                "{}/{}",
+                content_type.ctype(),
+                content_type.subtype().unwrap_or("octet-stream")
+            ),
+            None => "application/octet-stream".to_string(),
+        };
+        let contents = attachment.contents();
+        if let Some(text) = attachment_text::extract_text(&filename, &content_type, contents) {
+            attachment_texts.push(text);
+        }
+        attachments.push(Attachment {
+            filename,
+            content_type,
+            size: contents.len() as u64,
+        });
+    }
 
     let preview = match &body_text {
         Some(text) if !text.trim().is_empty() => build_preview(text, PREVIEW_MAX_CHARS),
@@ -617,7 +702,40 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> MessageBody {
         preview,
         has_attachments: !attachments.is_empty(),
         attachments,
+        attachment_text: attachment_text::join_texts(&attachment_texts),
+        list_unsubscribe: unsubscribe_header(parsed, "List-Unsubscribe"),
+        list_unsubscribe_post: unsubscribe_header(parsed, "List-Unsubscribe-Post"),
+        calendar_invite: calendar_invite(parsed),
     }
+}
+
+/// 找出邮件里的会议邀请部件并解析成回复所需的信息。
+///
+/// 邀请既可能作为附件（`text/calendar; method=REQUEST`，Outlook / Google 都是这种），
+/// 也可能作为正文的替代段（`multipart/alternative` 的第二个分支），两种都按 MIME 段
+/// 一视同仁地找：只认类型不认位置，避免漏掉只用正文段携带邀请的客户端。
+/// 一封邮件带多份日历时只取第一份，`parse_invite` 解析失败则视为没有邀请，
+/// 不因为一个坏部件影响整封邮件的正文展示。
+fn calendar_invite(parsed: &mail_parser::Message<'_>) -> Option<CalendarInvite> {
+    parsed
+        .parts
+        .iter()
+        .find(|part| part.is_content_type("text", "calendar"))
+        .and_then(|part| part.text_contents())
+        .and_then(|text| ics::parse_invite(text).ok())
+}
+
+/// 取指定头的原始值，同名头只认第一个非空值。
+///
+/// 用 `headers_raw` 而不是结构化取值：`List-Unsubscribe` 里是 URI 列表，
+/// 交给结构化解析会被当成地址簿字段，原样保留才能让前端按需拆出 mailto 与链接。
+fn unsubscribe_header(parsed: &mail_parser::Message<'_>, name: &str) -> Option<String> {
+    parsed
+        .headers_raw()
+        .find(|(header_name, value)| {
+            header_name.eq_ignore_ascii_case(name) && !value.trim().is_empty()
+        })
+        .map(|(_, value)| value.trim().to_string())
 }
 
 #[cfg(test)]
@@ -646,6 +764,10 @@ mod tests {
             attachments: Vec::new(),
             snoozed_until: None,
             labels: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            calendar_invite: None,
+            calendar_reply: String::new(),
         }
     }
 
@@ -866,5 +988,58 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert!(!html.to_lowercase().contains("script"), "脚本必须被清洗掉");
         assert_eq!(body.preview, "Hello HTML");
         assert!(!body.has_attachments);
+    }
+
+    #[test]
+    fn extract_body_keeps_unsubscribe_headers_raw() {
+        let raw: &[u8] = b"From: a@example.com\r\n\
+To: b@example.com\r\n\
+Subject: newsletter\r\n\
+List-Unsubscribe: <https://example.com/u?id=1>, <mailto:unsub@example.com?subject=unsubscribe>\r\n\
+List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+body\r\n";
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw)
+            .expect("应能解析");
+        let body = extract_body(&parsed);
+
+        // 原样保留两个地址：拆解留给前端，后端只负责落库
+        let header = body.list_unsubscribe.expect("应取到 List-Unsubscribe 头");
+        assert!(header.contains("https://example.com/u?id=1"), "实际: {}", header);
+        assert!(header.contains("mailto:unsub@example.com"), "实际: {}", header);
+        assert_eq!(
+            body.list_unsubscribe_post.as_deref(),
+            Some("List-Unsubscribe=One-Click")
+        );
+    }
+
+    #[test]
+    fn extract_body_without_unsubscribe_headers_keeps_none() {
+        let parsed = mail_parser::MessageParser::default()
+            .parse(SAMPLE_MIME)
+            .expect("示例邮件应能解析");
+        let body = extract_body(&parsed);
+        assert!(body.list_unsubscribe.is_none());
+        assert!(body.list_unsubscribe_post.is_none());
+    }
+
+    #[test]
+    fn unsubscribe_header_matches_case_insensitively() {
+        let raw: &[u8] = b"From: a@example.com\r\n\
+LIST-UNSUBSCRIBE: <https://example.com/u>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+body\r\n";
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw)
+            .expect("应能解析");
+        // 邮件头字段名大小写不敏感，全大写写法也必须识别
+        assert_eq!(
+            extract_body(&parsed).list_unsubscribe.as_deref(),
+            Some("<https://example.com/u>")
+        );
     }
 }

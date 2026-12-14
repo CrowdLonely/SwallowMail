@@ -91,6 +91,10 @@ mod tests {
             attachments: Vec::new(),
             snoozed_until: None,
             labels: Vec::new(),
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            calendar_invite: None,
+            calendar_reply: String::new(),
         }
     }
 

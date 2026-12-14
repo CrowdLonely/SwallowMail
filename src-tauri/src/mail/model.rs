@@ -72,6 +72,11 @@ pub enum AccountType {
     QQ,
     NetEase163,
     NetEase126,
+    /// POP3 收信账户。
+    ///
+    /// 没有服务商预设：POP3 主机由用户填，且发信仍走 SMTP。为了不改 `accounts` 表结构，
+    /// POP3 的主机与端口复用 `imap_host` / `imap_port` 两列存放，收信链路按账户类型分支。
+    Pop3,
 }
 
 fn default_subscribed() -> bool {
@@ -143,6 +148,23 @@ pub struct MailMessage {
     /// 由 store 的查询统一填充，不回写服务器 IMAP 关键字。
     #[serde(default)]
     pub labels: Vec<String>,
+    /// `List-Unsubscribe` 头原文（RFC 2369），形如 `<mailto:u@x>, <https://x/u>`。
+    /// 只有取正文时才拿得到该头，所以由 `fetch_message_body` 解析后回写本行；
+    /// 存原文而不是解析结果，具体取哪个 URI 由前端按「一键退订优先」的规则决定。
+    #[serde(default)]
+    pub list_unsubscribe: Option<String>,
+    /// `List-Unsubscribe-Post` 头原文（RFC 8058）。值为 `List-Unsubscribe=One-Click`
+    /// 表示服务端支持一次 POST 直接退订，不需要用户去网页确认。
+    #[serde(default)]
+    pub list_unsubscribe_post: Option<String>,
+    /// 邮件携带的会议邀请（`text/calendar` 部件解析结果）；`None` 表示没有邀请。
+    /// 与退订头一样只有取正文时才解析得到，所以由取正文流程回写本行。
+    #[serde(default)]
+    pub calendar_invite: Option<CalendarInvite>,
+    /// 用户对该邀请的回复：`accept` / `tentative` / `decline`，空串表示还没回复。
+    /// 纯本地状态，服务器侧以发出去的回复邮件为准，不回写 IMAP 关键字。
+    #[serde(default)]
+    pub calendar_reply: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +180,38 @@ pub struct Contact {
     pub address: String,
     /// 该地址在扫描范围内出现的邮件数，用于把常用联系人排在前面。
     pub count: i64,
+}
+
+/// CardDAV 地址簿配置，按邮件账户挂一份。
+///
+/// 单独建表而不给 `accounts` 加列：地址簿服务器、账号密码与邮件账户都可能不同
+/// （例如用 Nextcloud 地址簿配 QQ 邮箱），塞进 `accounts` 会迫使两者强行共用凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDavConfig {
+    pub account_id: String,
+    /// 用户填写的地址簿根地址，用于每轮同步重新发现集合。
+    pub base_url: String,
+    /// 上一轮同步发现的地址簿集合地址，为空表示还没同步过。
+    pub book_url: String,
+    pub username: String,
+    /// 落库时加密；读出时解密，与账户密码同一套 `PasswordCipher`。
+    pub password: String,
+    pub enabled: bool,
+    pub last_sync: Option<DateTime<Utc>>,
+}
+
+/// 地址簿里的一条联系人，按 `(account_id, href)` 唯一。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDavContact {
+    pub account_id: String,
+    /// 服务器给的资源地址，跨会话稳定，是同步时的去重键。
+    pub href: String,
+    pub uid: String,
+    pub name: String,
+    pub address: String,
+    /// 服务器返回的 `getetag`；写回时作为 `If-Match` 做乐观锁。
+    pub etag: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +286,111 @@ pub struct VirtualFolder {
     /// 关键词，匹配主题/发件人/收件人；空串表示不按关键词过滤。
     #[serde(default)]
     pub keyword: String,
+}
+
+/// 用户自建的待办事项（本地表 `mail_tasks`）。
+///
+/// 纯本地能力：任务只存本机，不回写服务器，也不产生任何 IMAP/SMTP 交互。
+/// 可以关联一封邮件，用于从待办跳回原邮件；主题另存一份快照，
+/// 是因为邮件被删除或移出本地缓存后，待办仍要能说明「这是哪封邮件的事」，
+/// 不能依赖联表查询来展示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTask {
+    pub id: String,
+    pub title: String,
+    /// 备注，可空。
+    #[serde(default)]
+    pub note: String,
+    /// 到期时间；`None` 表示不限期。
+    #[serde(default)]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed: bool,
+    /// 关联邮件的本地 ID；`None` 表示独立任务。
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// 关联邮件主题快照，仅用于展示；空串表示没有关联邮件。
+    #[serde(default)]
+    pub message_subject: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 邮件里携带的会议邀请（iTIP，RFC 5546），由 `text/calendar` 部件解析而来。
+///
+/// 只保留回复所需的最小字段：iTIP 回复必须原样回带 `uid` 与 `sequence`，
+/// 组织者的日历客户端才能把这次回复挂到同一个事件上；组织者地址决定回复邮件的收件人。
+/// 解析结果按 JSON 落库，避免每次读邮件都重新解析一遍 iCalendar 文本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarInvite {
+    pub uid: String,
+    /// iTIP 方法（`REQUEST` / `CANCEL` / `REPLY`），大写；空串表示报文没声明方法。
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub location: String,
+    /// 组织者显示名，可能为空。
+    #[serde(default)]
+    pub organizer_name: String,
+    /// 组织者邮箱；空串表示报文里没有组织者，前端据此不提供回复按钮。
+    #[serde(default)]
+    pub organizer_email: String,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    #[serde(default)]
+    pub all_day: bool,
+    /// 序列号：同一 UID 的事件每次更新递增，回复时原样回带。
+    #[serde(default)]
+    pub sequence: i64,
+}
+
+/// 用户自建的日历事件（本地表 `calendar_events`）。
+///
+/// 纯本地能力：事件只存本机，可导入导出 iCalendar（`.ics`）文件，不做 CalDAV 同步。
+/// `rrule` 原样保存不展开：展开重复规则需要时区与例外日期（EXDATE）配合，
+/// 一旦展开不完整就会丢事件，保留原文至少能保证导出后语义不丢。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub location: String,
+    pub start_at: DateTime<Utc>,
+    pub end_at: DateTime<Utc>,
+    /// 全天事件：只显示日期，不显示时分。
+    #[serde(default)]
+    pub all_day: bool,
+    /// iCalendar UID，导入导出时用它去重；本地新建时由 id 派生。
+    #[serde(default)]
+    pub uid: String,
+    /// 原始 RRULE 文本，原样保留不展开。
+    #[serde(default)]
+    pub rrule: String,
+    /// 提前多少分钟提醒；`None` 表示不提醒。
+    #[serde(default)]
+    pub reminder_minutes: Option<i64>,
+    /// 来源：`local` 手动新建 / `ics` 从文件导入。
+    #[serde(default)]
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 一条待弹出的日历提醒（提醒线程用，不外发给前端）。
+///
+/// `fire_at` 单独存一份而不在查询时临时算 `start_at - reminder_minutes`：
+/// 用户稍后提醒后 `fire_at` 会被推后，需要以库里的值为准，不能由事件时间反推。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarReminder {
+    pub event_id: String,
+    pub title: String,
+    pub start_at: DateTime<Utc>,
+    pub fire_at: DateTime<Utc>,
 }
 
 /// 定时发送任务的附件：正文以 base64 落库，避免在 SQLite 的 TEXT 列里塞字节数组。
@@ -400,6 +559,7 @@ impl AccountType {
             AccountType::Outlook => "outlook",
             AccountType::Exchange => "exchange",
             AccountType::Imap => "custom",
+            AccountType::Pop3 => "pop3",
         }
     }
 }
@@ -590,6 +750,69 @@ impl RuleAction {
     }
 }
 
+/// 按账户配置的休假自动回复。
+///
+/// 生效范围只有一个文件夹（收件箱）与一个时间窗，时间窗两端可缺省（`None` 表示不限）。
+/// `subject` 里可写 `{subject}` 占位符替换原邮件主题；留空时用 `Auto: 原主题`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoReplyConfig {
+    pub account_id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    /// 时间窗起点（含）。为 `None` 表示不设起点。
+    #[serde(default)]
+    pub start_at: Option<DateTime<Utc>>,
+    /// 时间窗终点（含）。为 `None` 表示不设终点。
+    #[serde(default)]
+    pub end_at: Option<DateTime<Utc>>,
+}
+
+impl AutoReplyConfig {
+    /// 未配置过的账户返回一份「关闭且空内容」的默认配置，前端据此直接渲染表单。
+    pub fn new(account_id: &str) -> Self {
+        Self {
+            account_id: account_id.to_string(),
+            enabled: false,
+            subject: String::new(),
+            body: String::new(),
+            start_at: None,
+            end_at: None,
+        }
+    }
+}
+
+/// AI 助手（摘要与翻译）的全局配置。
+///
+/// 只走 OpenAI 兼容的 `/chat/completions` 协议：`base_url` / `model` / `api_key`
+/// 三个字符串就能覆盖 OpenAI、DeepSeek、Kimi、Ollama 本地模型等，换厂商只改设置，
+/// 不需要为每家写一条分支。`api_key` 与其他敏感字段同一套 `PasswordCipher` 加密落库。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+}
+
+/// 桌面小组件需要的数据：收件箱未读总数 + 最近几封未读邮件。
+///
+/// 只统计 `folders.special_use = 'Inbox'` 的文件夹：草稿与已发送里的 `is_read = 0`
+/// 属于「还没读过的自己写的信」，算进未读会让角标恒高不下。列表复用
+/// [`MailMessage`]，前端只取发件人/主题/时间，不额外定义一套精简结构。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetSummary {
+    pub unread_total: u32,
+    pub messages: Vec<MailMessage>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +826,7 @@ mod tests {
         assert_eq!(AccountType::Outlook.key(), "outlook");
         assert_eq!(AccountType::Exchange.key(), "exchange");
         assert_eq!(AccountType::Imap.key(), "custom");
+        assert_eq!(AccountType::Pop3.key(), "pop3");
     }
 
     #[test]
@@ -692,6 +916,10 @@ mod tests {
     #[test]
     fn custom_account_type_has_no_preset() {
         assert!(preset_for(AccountType::Imap).is_none());
+        assert!(
+            preset_for(AccountType::Pop3).is_none(),
+            "POP3 主机由用户填写，不能有内置预设，否则会给出错误的默认主机"
+        );
     }
 
     #[test]

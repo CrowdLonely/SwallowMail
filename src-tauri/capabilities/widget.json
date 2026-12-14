@@ -1,0 +1,9 @@
+{
+  "identifier": "widget",
+  "description": "Capability for the desktop widget window",
+  "windows": ["widget"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

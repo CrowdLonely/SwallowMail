@@ -11,6 +11,49 @@ pub struct FileAttachment {
     pub data: Vec<u8>,
 }
 
+/// 已读回执请求头（RFC 8098）。
+///
+/// lettre 没有内置这个头的类型，按 `Header` trait 自己实现一份。
+/// 头值必须是纯地址：塞显示名会引入头注入风险，回执接收方也不需要显示名。
+/// 本项目只在写信时可选追加该头，收到带该头的邮件一律忽略、不自动回执。
+#[derive(Debug, Clone)]
+pub struct DispositionNotificationTo(pub String);
+
+impl lettre::message::header::Header for DispositionNotificationTo {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Disposition-Notification-To")
+    }
+
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.to_string()))
+    }
+
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
+    }
+}
+
+/// 自动回复标记（RFC 3834）。
+///
+/// 休假自动回复必须带 `Auto-Submitted: auto-replied`：对方也是自动回复机器人时，
+/// 它靠这个头判断「这是机器发的」而不再回，否则两个机器人会来回互发到死循环。
+#[derive(Debug, Clone)]
+pub struct AutoSubmitted(pub String);
+
+impl lettre::message::header::Header for AutoSubmitted {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Auto-Submitted")
+    }
+
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.to_string()))
+    }
+
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SmtpError {
     #[error("构建邮件失败: {0}")]
@@ -92,13 +135,21 @@ pub struct ComposeMail {
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<FileAttachment>,
+    /// 是否请求对方发送已读回执。为真时追加 `Disposition-Notification-To` 头，
+    /// 值就是发件人地址（回执发回给写信的人）。
+    pub request_receipt: bool,
+    /// 是否为休假自动回复。为真时追加 `Auto-Submitted: auto-replied` 头（RFC 3834）。
+    pub auto_replied: bool,
 }
 
 /// 构建完整的 MIME 报文。
 ///
-/// 发送与「追加到已发送文件夹」共用同一份字节：旧实现只在 SMTP 里拼报文，
-/// 服务器上的已发送副本只能靠服务器自己记录，客户端 APPEND 时无法复用。
-fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
+/// 发送、追加到已发送文件夹、同步草稿到服务器三处共用同一份构造逻辑：
+/// 旧实现只在 SMTP 里拼报文，客户端 APPEND 时无法复用。
+///
+/// `keep_bcc` 只在草稿场景为真：lettre 默认在构造完成后移除 `Bcc` 头（收件人已进信封），
+/// 但草稿要以报文本身为准，去掉密送名单后从别的客户端打开草稿就看不到密送收件人了。
+fn build_message(compose: &ComposeMail, keep_bcc: bool) -> Result<Message, SmtpError> {
     let from_addr = format_address(&compose.from);
     let to_addrs: Vec<String> = compose.to.iter().map(format_address).collect();
     let cc_addrs: Vec<String> = compose.cc.iter().map(format_address).collect();
@@ -111,6 +162,16 @@ fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
                 .map_err(|e| SmtpError::BuildFailed(e.to_string()))?,
         )
         .subject(&compose.subject);
+
+    // 已读回执请求只写地址：头值里塞显示名容易踩到头注入，回执接收方也不需要显示名
+    if compose.request_receipt {
+        builder = builder.header(DispositionNotificationTo(compose.from.address.clone()));
+    }
+
+    // RFC 3834：自动回复必须自报身份，否则对方同样是自动回复时会形成互发死循环
+    if compose.auto_replied {
+        builder = builder.header(AutoSubmitted("auto-replied".to_string()));
+    }
 
     for addr in &to_addrs {
         builder = builder.to(addr
@@ -129,6 +190,11 @@ fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
     }
 
     let has_attachments = !compose.attachments.is_empty();
+
+    // 必须在 `.body()` / `.multipart()` 之前调用：Bcc 头的移除发生在构造 Message 的那一步
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
 
     let message = if has_attachments {
         let mut multipart = lettre::message::MultiPart::mixed().build();
@@ -200,7 +266,7 @@ fn build_message(compose: &ComposeMail) -> Result<Message, SmtpError> {
 /// 返回原始字节是为了让命令层能把同一份内容 APPEND 到服务器的已发送文件夹，
 /// 保证「本地看到的已发送」与「对方收到的」完全一致。
 pub fn send_mail(account: &MailAccount, compose: &ComposeMail) -> Result<Vec<u8>, SmtpError> {
-    let message = build_message(compose)?;
+    let message = build_message(compose, false)?;
     let raw = message.formatted();
     let transport = create_transport(account)?;
     transport
@@ -208,6 +274,14 @@ pub fn send_mail(account: &MailAccount, compose: &ComposeMail) -> Result<Vec<u8>
         .map_err(|e| SmtpError::SendFailed(e.to_string()))?;
 
     Ok(raw)
+}
+
+/// 构造草稿报文，供 `APPEND` 到服务器草稿箱使用。
+///
+/// 与发送共用同一份构造逻辑，唯一差别是保留 `Bcc` 头：草稿是给用户回来接着编辑的，
+/// 密送名单必须留在报文里，否则换个客户端打开就丢了。
+pub fn build_draft_raw(compose: &ComposeMail) -> Result<Vec<u8>, SmtpError> {
+    Ok(build_message(compose, true)?.formatted())
 }
 
 fn format_address(addr: &MailAddress) -> String {
@@ -282,12 +356,61 @@ mod tests {
             body_text: "正文内容".to_string(),
             body_html: Some("<p>正文内容</p>".to_string()),
             attachments: vec![],
+            request_receipt: false,
+            auto_replied: false,
         }
     }
 
     #[test]
+    fn builds_message_without_auto_submitted_header_by_default() {
+        let text = String::from_utf8(build_message(&compose(), false).unwrap().formatted()).unwrap();
+        assert!(
+            !text.contains("Auto-Submitted"),
+            "普通发信不应带自动回复标记，否则对方会当成机器邮件处理"
+        );
+    }
+
+    #[test]
+    fn builds_message_with_auto_submitted_header_when_auto_replied() {
+        let mut compose = compose();
+        compose.auto_replied = true;
+        let text = String::from_utf8(build_message(&compose, false).unwrap().formatted()).unwrap();
+        assert!(
+            text.contains("Auto-Submitted: auto-replied"),
+            "休假自动回复必须带 RFC 3834 标记，否则两台自动回复会互发死循环，实际报文: {}",
+            text
+        );
+    }
+
+    #[test]
+    fn builds_message_without_receipt_header_by_default() {
+        let text = String::from_utf8(build_message(&compose(), false).unwrap().formatted()).unwrap();
+        assert!(
+            !text.contains("Disposition-Notification-To"),
+            "未勾选回执时不应带请求头"
+        );
+    }
+
+    #[test]
+    fn builds_message_with_receipt_header_when_requested() {
+        let mut compose = compose();
+        compose.request_receipt = true;
+        let text = String::from_utf8(build_message(&compose, false).unwrap().formatted()).unwrap();
+        // 头值必须是纯地址，不能带显示名「张三」，否则回执接收方解析出错
+        assert!(
+            text.contains("Disposition-Notification-To: zhangsan@example.com"),
+            "勾选回执时应追加请求头且值为发件地址，实际报文: {}",
+            text
+        );
+        assert!(
+            !text.contains("Disposition-Notification-To: 张三"),
+            "请求头不应带显示名"
+        );
+    }
+
+    #[test]
     fn builds_message_with_recipients() {
-        let message = build_message(&compose()).expect("构建报文");
+        let message = build_message(&compose(), false).expect("构建报文");
         let raw = message.formatted();
         let text = String::from_utf8(raw).expect("报文应为 UTF-8");
         assert!(text.contains("To: a@example.com"), "报文应包含收件人");
@@ -316,8 +439,17 @@ mod tests {
         compose.cc.clear();
         compose.bcc.clear();
         assert!(
-            build_message(&compose).is_err(),
+            build_message(&compose, false).is_err(),
             "没有收件人时 lettre 应报错，不能静默构建"
         );
+    }
+
+    #[test]
+    fn draft_raw_keeps_bcc_header() {
+        // 草稿要存到服务器草稿箱，换客户端打开必须还能看到密送名单
+        let raw = build_draft_raw(&compose()).expect("构建草稿报文");
+        let text = String::from_utf8(raw).expect("报文应为 UTF-8");
+        assert!(text.contains("Bcc: b@example.com"), "草稿报文应保留密送头");
+        assert!(text.contains("To: a@example.com"), "草稿报文应保留收件人");
     }
 }

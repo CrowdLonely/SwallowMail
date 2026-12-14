@@ -167,9 +167,64 @@ pub fn create_custom_account(
     }
 }
 
+/// 构造 POP3 收信账户。
+///
+/// POP3 只有收信协议，发信仍走 SMTP，因此两类参数都要填。为不改 `accounts` 表结构，
+/// POP3 的主机与端口写进 `imap_host` / `imap_port`，收信链路按 `account_type` 分支走 POP3。
+pub fn create_pop3_account(
+    email: &str,
+    password: &str,
+    display_name: &str,
+    pop3_host: &str,
+    pop3_port: u16,
+    smtp_host: &str,
+    smtp_port: u16,
+    use_ssl: bool,
+    username: &str,
+) -> MailAccount {
+    MailAccount {
+        id: uuid::Uuid::new_v4().to_string(),
+        display_name: effective_display_name(display_name, email),
+        email_address: email.to_string(),
+        account_type: AccountType::Pop3,
+        imap_host: pop3_host.to_string(),
+        imap_port: pop3_port,
+        smtp_host: smtp_host.to_string(),
+        smtp_port,
+        username: effective_username(username, email),
+        password: password.to_string(),
+        use_ssl,
+        created_at: Utc::now(),
+        auth_type: AuthType::Password,
+        refresh_token: None,
+        aliases: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pop3_account_keeps_pop3_and_smtp_endpoints() {
+        let account = create_pop3_account(
+            "me@example.com",
+            "secret",
+            "我的 POP3",
+            "pop3.example.com",
+            995,
+            "smtp.example.com",
+            465,
+            true,
+            "",
+        );
+        assert_eq!(account.account_type, AccountType::Pop3);
+        assert_eq!(account.imap_host, "pop3.example.com", "POP3 主机复用 imap_host 列");
+        assert_eq!(account.imap_port, 995);
+        assert_eq!(account.smtp_host, "smtp.example.com");
+        assert_eq!(account.username, "me@example.com", "用户名留空时退回邮箱地址");
+        assert!(account.use_ssl);
+    }
 
     #[test]
     fn qq_account_uses_preset_servers() {
